@@ -1,0 +1,9 @@
+fastapi==0.115.0
+uvicorn==0.30.6
+pydantic==2.9.2
+pydantic-settings==2.7.1
+httpx==0.28.1
+cryptography==44.0.3
+PyJWT==2.10.1
+regex==2026.1.15
+PyYAML==6.0.3

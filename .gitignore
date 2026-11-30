@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+runtime/
+*.sqlite*
+*.db
+*.pem
+.venv/
+vendor/
+__pycache__/
+.pytest_cache/
+node_modules/
+dist/
+artifacts/
+*.log

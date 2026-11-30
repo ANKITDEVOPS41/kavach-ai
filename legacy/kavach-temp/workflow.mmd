@@ -1,0 +1,2 @@
+flowchart LR
+ A[USER / DATA<br/>Synthetic request] --> B[PREPROCESS<br/>Regex redaction + deny rules] --> C[AI / LOGIC<br/>Ollama JSON + Python policy] --> D[APPLICATION<br/>Block or human approval<br/>Gemini only after approval] --> E[OUTPUT<br/>Validated draft + receipt]

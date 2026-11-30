@@ -1,0 +1,19 @@
+{
+  "request_id": "457250bc-264d-4470-bfdc-eb0d25958e32",
+  "event": "inspection",
+  "decision": "REDACT",
+  "reason_codes": [
+    "seeded_patterns_removed"
+  ],
+  "local_risk": "safe",
+  "redactions": {
+    "EMAIL": 1,
+    "ACCOUNT": 1
+  },
+  "payload_hash": "a4e765cb6ef83e0dc49db37bd827c91d1c0a0eddc81ce356818814ed19e3a4c4",
+  "cloud_called": false,
+  "policy": "demo-v1",
+  "timestamp_ns": 1796028416295358798,
+  "previous_hash": "e558f8598ae8ef40629755d68fd37158c68929bc3f884a947c2bb008c37bdf05",
+  "hash": "1120459768f44085f7c42152f70523d9e3436e200059b4b2b87e4c6559e3dafc"
+}

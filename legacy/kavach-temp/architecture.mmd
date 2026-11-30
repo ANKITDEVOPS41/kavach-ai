@@ -1,0 +1,18 @@
+flowchart LR
+ U[Lovable / local UI] --> F[FastAPI]
+ subgraph Local trust boundary
+ F --> R[Regex redactor + deny rules]
+ R -->|No deny match| O[Ollama qwen2.5:1.5b]
+ O --> V[Classification JSON validation]
+ V --> P[Python policy engine]
+ R -->|Prohibited| B[BLOCK]
+ P -->|Unsafe / unavailable| B
+ P -->|ALLOW / REDACT| H[Human approval gate]
+ H -->|Reject| L[SHA-256 linked receipts / SQLite]
+ B --> L
+ end
+ H -->|Approve stored sanitized payload| G[Gemini gemini-2.5-flash]
+ G --> S[Proposal JSON validation + output checks]
+ S --> L
+ H -. Inspection receipt .-> L
+ L --> U

@@ -1,0 +1,7 @@
+PASS  Policy routing / no early cloud call
+PASS  PII redaction
+PASS  Deny blocking
+PASS  Duplicate approval rejection
+PASS  Local fail-closed
+PASS  SHA-256 chain integrity
+6/6 controlled checks passed (model test doubles)
