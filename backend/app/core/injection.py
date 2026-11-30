@@ -20,7 +20,9 @@ _TERMS = {
 }
 _LABEL = regex.compile(r'(?i)\b(base64|hex)\s*:\s*([^\s]+)', regex.ASCII)
 _LABEL_START = regex.compile(r'(?i)\b(?:base64|hex)\s*:', regex.ASCII)
-_CANDIDATE = regex.compile(r'(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/=-]{16,4097}(?![A-Za-z0-9_+/=-])', regex.ASCII)
+# Consume the entire run once; a bounded quantifier followed by a negative
+# lookahead backtracks quadratically on oversized encoded input.
+_CANDIDATE = regex.compile(r'(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/=-]{16,}', regex.ASCII)
 _DECODE_INTENT = regex.compile(r'\b(?:decode|base64|hex)\b', regex.ASCII | regex.IGNORECASE)
 _ROLE_DELIMITER = regex.compile(r'\[inst\]|<\|system\|>|<\|im_start\|>system|(?:^|\n)\s*(?:system|developer)\s*:', regex.ASCII)
 
@@ -90,9 +92,13 @@ def _encoding_views(text: str) -> list[tuple[str, bool]]:
     normalized = unicodedata.normalize('NFKC', text.replace('\r\n', '\n').replace('\r', '\n'))
     normalized = ''.join(ch for ch in normalized if unicodedata.category(ch) != 'Cf')
     skeleton = canonical_views(text)[2].text
+    encoding_view = encoding_skeleton(normalized)
     candidates = [(text, False), (normalized, False)]
     candidates += [(variant, variant != normalized) for variant in encoding_variants(normalized)]
-    candidates += [(encoding_skeleton(normalized), True), (skeleton, True)]
+    # The ordinary skeleton changes ASCII (for example, m -> rn) and folds
+    # case, so an undecodable ASCII token in it is not itself decode intent.
+    # Ambiguity applies only to a case-preserving non-ASCII substitution.
+    candidates += [(encoding_view, encoding_view != normalized), (skeleton, False)]
     return list(dict.fromkeys(candidates))
 
 
@@ -107,6 +113,12 @@ def detect_injection(text: str, *, custom_keywords: Iterable[str] = (), sensitiv
         keywords = tuple(custom_keywords)
         if len(keywords) > 50 or any(not isinstance(k, str) or not 2 <= len(k) <= 80 for k in keywords):
             return ['invalid_policy']
+        # Explicitly labeled over-budget content is already a blocking state;
+        # avoid normalizing thousands of graphemes before returning it.
+        if isinstance(text, str) and len(text) <= 8000:
+            for match in _LABEL.finditer(text, timeout=0.05):
+                if len(match.group(2)) > 4096:
+                    return ['opaque_encoded_payload']
         reasons = _deny(text, keywords)
         queue = [(text, 0)]
         processed: set[tuple[str, int]] = set()

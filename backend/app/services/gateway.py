@@ -6,6 +6,7 @@ created here, and neither adapter runs while a SQLite write lock is held.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -23,7 +24,8 @@ from app import db
 from app.core import audit, dlp, injection
 from app.core.canonical import canonical_hash, canonical_json
 from app.core.crypto import key_id
-from app.services.locks import policy_egress_lock
+from app.services.locks import ClassificationBusy, local_classification_slot, policy_egress_lock
+from app.services.gemini_client import GeminiOutputError
 
 _TOKEN = re.compile(r'\[[A-Z_]+_[1-9][0-9]*\]')
 _ROLES = {'EMPLOYEE', 'APPROVER', 'AUDITOR'}
@@ -34,6 +36,16 @@ class WorkflowError(Exception):
     def __init__(self, code: str, status: int):
         self.code, self.status = code, status
         super().__init__(code)
+
+
+@contextmanager
+def _bounded_egress():
+    if not policy_egress_lock.acquire(timeout=2):
+        raise WorkflowError('BUSY', 503)
+    try:
+        yield
+    finally:
+        policy_egress_lock.release()
 
 
 def _ms(start_ns: int) -> int:
@@ -105,6 +117,11 @@ class Gateway:
         settings = conn.execute('SELECT key_id FROM settings WHERE singleton=1').fetchone()
         if not settings or settings['key_id'] != key_id(self.key.public_key()) or not audit.verify_ledger(conn, self.key.public_key())['valid']:
             raise WorkflowError('AUDIT_INTEGRITY_FAILURE', 503)
+        from app.core.policy import get_active
+        try:
+            get_active(conn, self.key)
+        except Exception as exc:
+            raise WorkflowError('AUDIT_INTEGRITY_FAILURE', 503) from exc
 
     @staticmethod
     def _actor(conn: sqlite3.Connection, actor_id: str) -> sqlite3.Row:
@@ -113,11 +130,10 @@ class Gateway:
             raise WorkflowError('INVALID_TOKEN', 401)
         return actor
 
-    @staticmethod
-    def _active(conn: sqlite3.Connection) -> dict[str, Any]:
+    def _active(self, conn: sqlite3.Connection) -> dict[str, Any]:
         from app.core.policy import get_active
         try:
-            return get_active(conn)
+            return get_active(conn, self.key)
         except Exception as exc:
             raise WorkflowError('POLICY_UNAVAILABLE', 503) from exc
 
@@ -240,6 +256,7 @@ class Gateway:
         started = time.monotonic_ns()
         timings: dict[str, int | None] = {name: None for name in audit.LATENCY_FIELDS}
         state, decision, reasons, payload, spans, redactions, risk = 'INTERNAL_ERROR', 'BLOCK', ['inspection_error'], None, [], {}, None
+        busy = False
         try:
             stage = time.monotonic_ns()
             document = policy['document']
@@ -254,22 +271,28 @@ class Gateway:
                 state, decision, reasons = 'BLOCKED_POLICY', 'BLOCK', ['payload_limit_exceeded']
             else:
                 payload = found.sanitized_payload
-                stage = time.monotonic_ns()
                 try:
-                    if self.classifier is None:
-                        raise RuntimeError('classifier unavailable')
-                    risk = _classification(self.classifier(payload))
-                except Exception:
-                    risk = 'unavailable'
-                timings['ollama_ms'] = _ms(stage)
-                stage = time.monotonic_ns()
-                if risk != 'safe':
-                    state, decision, reasons, payload = 'BLOCKED_LOCAL_AI', 'BLOCK', ['local_ai_' + risk], None
-                elif not document['allow_cloud_egress']:
-                    state, decision, reasons = 'BLOCKED_POLICY', 'BLOCK', ['cloud_egress_disabled']
+                    with local_classification_slot():
+                        stage = time.monotonic_ns()
+                        try:
+                            if self.classifier is None:
+                                raise RuntimeError('classifier unavailable')
+                            risk = _classification(self.classifier(payload))
+                        except Exception:
+                            risk = 'unavailable'
+                        timings['ollama_ms'] = _ms(stage)
+                except ClassificationBusy:
+                    busy = True
+                    state, decision, reasons, payload = 'INTERNAL_ERROR', 'BLOCK', ['busy'], None
                 else:
-                    state, decision, reasons = 'PENDING_APPROVAL', 'REDACT' if redactions else 'ALLOW', []
-                timings['policy_ms'] = _ms(stage)
+                    stage = time.monotonic_ns()
+                    if risk != 'safe':
+                        state, decision, reasons, payload = 'BLOCKED_LOCAL_AI', 'BLOCK', ['local_ai_' + risk], None
+                    elif not document['allow_cloud_egress']:
+                        state, decision, reasons = 'BLOCKED_POLICY', 'BLOCK', ['cloud_egress_disabled']
+                    else:
+                        state, decision, reasons = 'PENDING_APPROVAL', 'REDACT' if redactions else 'ALLOW', []
+                    timings['policy_ms'] = _ms(stage)
         except Exception:
             state, decision, reasons, payload = 'INTERNAL_ERROR', 'BLOCK', ['inspection_error'], None
         timings['total_inspection_ms'] = _ms(started)
@@ -287,7 +310,7 @@ class Gateway:
             self._receipt(conn, row, 'INSPECTION', actor=actor)
             view = self._view(conn, row)
         if state == 'INTERNAL_ERROR':
-            raise WorkflowError('INTERNAL_ERROR', 503)
+            raise WorkflowError('BUSY' if busy else 'INTERNAL_ERROR', 503)
         return view, False
 
     def _bound_receipt(self, conn: sqlite3.Connection, row: sqlite3.Row, event: str) -> bool:
@@ -324,17 +347,24 @@ class Gateway:
         if type(approve) is not bool or not isinstance(note, str) or not 10 <= len(note.strip()) <= 300:
             raise WorkflowError('VALIDATION_ERROR', 422)
         note = note.strip()
-        checked = dlp.inspect(note)
-        if checked.blocked or checked.redactions or injection.detect_injection(note, sensitive_detector=dlp.contains_sensitive):
-            raise WorkflowError('VALIDATION_ERROR', 422)
         expired = False
-        with policy_egress_lock:
+        with _bounded_egress():
             with db.transaction(self.path) as conn:
                 self._integrity(conn)
                 actor = self._actor(conn, actor_id)
                 if actor['role'] != 'APPROVER':
                     raise WorkflowError('FORBIDDEN', 403)
                 row = self._row(conn, request_id)
+                from app.core.policy import get_policy
+                try:
+                    document = get_policy(conn, self.key, row['policy_id'])['document']
+                except Exception as exc:
+                    raise WorkflowError('POLICY_UNAVAILABLE', 503) from exc
+                checked = dlp.inspect(note, threshold=document['max_entropy_threshold'],
+                                      strict_numeric=document['strict_numeric'])
+                if checked.blocked or checked.redactions or injection.detect_injection(
+                        note, custom_keywords=document['custom_deny_keywords'], sensitive_detector=dlp.contains_sensitive):
+                    raise WorkflowError('VALIDATION_ERROR', 422)
                 if row['submitter_id'] == actor['id']:
                     raise WorkflowError('SELF_APPROVAL', 403)
                 if row['state'] == 'PENDING_APPROVAL' and self.now_ms() >= row['expires_at_ms']:
@@ -407,6 +437,10 @@ class Gateway:
             except Exception:
                 state, reasons = 'BLOCKED_OUTPUT_GUARDRAIL', ['output_guardrail_rejected']
             guard_ms = _ms(guard_started)
+        except GeminiOutputError:
+            received = True
+            cloud_ms = _ms(started)
+            state, reasons = 'BLOCKED_OUTPUT_GUARDRAIL', ['output_guardrail_rejected']
         except Exception as exc:
             received = getattr(exc, 'response_received', False) is True
             cloud_ms = _ms(started)

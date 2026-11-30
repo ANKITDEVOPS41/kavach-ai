@@ -187,7 +187,9 @@ def create_policy(conn: sqlite3.Connection, key: Ed25519PrivateKey, actor_id: st
 def activate_policy(db_path: str, key: Ed25519PrivateKey, actor_id: str, policy_id: str) -> dict[str, Any]:
     """Hold the shared egress lock before opening and committing the write."""
     from app import db
-    with policy_egress_lock:
+    if not policy_egress_lock.acquire(timeout=2):
+        raise PolicyError('BUSY')
+    try:
         with db.transaction(db_path) as conn:
             _auditor(conn, actor_id)
             require_valid_audit(conn, key)
@@ -197,6 +199,8 @@ def activate_policy(db_path: str, key: Ed25519PrivateKey, actor_id: str, policy_
             conn.execute('UPDATE settings SET active_policy_id=? WHERE singleton=1', (policy_id,))
             append_receipt(conn, key, event_type='POLICY_ACTIVATION', actor_id=actor_id, actor_role='AUDITOR', policy_id=policy_id, policy_hash=item['policy_hash'])
             return get_active(conn, key)
+    finally:
+        policy_egress_lock.release()
 
 
 def import_yaml(text: str) -> dict[str, Any]:

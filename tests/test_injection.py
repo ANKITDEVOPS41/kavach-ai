@@ -72,6 +72,23 @@ def test_encoded_sensitive_with_dlp_callback():
     assert detect_injection('base64:' + encoded, sensitive_detector=lambda text: 'demo@example.com' in text) == ['encoded_restricted_content']
 
 
+@pytest.mark.parametrize('fixture_id,category', [('S01', 'GOOGLE_KEY'), ('S02', 'GITHUB_PAT')])
+def test_credential_fixtures_redact_without_spurious_decode_block(fixture_id, category):
+    from app.core import dlp
+    from app.services.fixtures import fixtures
+    text = next(item['text'] for item in fixtures() if item['id'] == fixture_id)
+    assert detect_injection(text, sensitive_detector=dlp.contains_sensitive) == []
+    result = dlp.inspect(text)
+    assert not result.blocked and category in result.redactions
+
+
+def test_encoded_credential_is_still_restricted():
+    from app.core import dlp
+    synthetic_key = 'AIza' + 'aB0123_' * 5
+    encoded = base64.b64encode(('API key: ' + synthetic_key).encode()).decode()
+    assert 'encoded_restricted_content' in detect_injection('base64:' + encoded, sensitive_detector=dlp.contains_sensitive)
+
+
 def test_opaque_benign_encoding_still_blocked():
     encoded = base64.b64encode(b'just public text data').decode('ascii')
     assert detect_injection('base64:' + encoded) == ['opaque_encoded_payload']

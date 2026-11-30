@@ -6,6 +6,7 @@ runtime/
 *.db
 *.pem
 .venv/
+.venv-*/
 vendor/
 __pycache__/
 .pytest_cache/

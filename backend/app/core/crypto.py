@@ -256,6 +256,15 @@ def load_or_create_key(path: str | Path, conn: sqlite3.Connection) -> Ed25519Pri
         private = serialization.load_pem_private_key(pem, password=None)
         if not isinstance(private, Ed25519PrivateKey):
             raise ValueError('signing key is not Ed25519')
-    if recorded and recorded != {key_id(private.public_key())}:
+    identity = conn.execute('SELECT key_id FROM settings WHERE singleton=1').fetchone() if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+    ).fetchone() else None
+    # A corrupted receipt's indexed key_id must remain inspectable. Once the
+    # ledger is initialized, the configured key must match the ledger identity;
+    # receipt mismatches are reported by the verifier and block all mutations.
+    if identity:
+        if identity[0] != key_id(private.public_key()):
+            raise RuntimeError('signing key does not match ledger')
+    elif recorded and recorded != {key_id(private.public_key())}:
         raise RuntimeError('signing key does not match ledger')
     return private

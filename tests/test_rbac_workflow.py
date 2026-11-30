@@ -117,6 +117,16 @@ def test_reviewer_note_required(system):
     _assert_error('VALIDATION_ERROR', 422, lambda: _decision(system, request['request_id'], note='Send to demo@example.com'))
 
 
+def test_review_note_uses_request_policy_threshold(system):
+    with closing(db.connect(system['path'])) as conn:
+        target = conn.execute("SELECT id FROM policies WHERE profile_name='BFSI-Strict-v2'").fetchone()['id']
+    policy.activate_policy(system['path'], system['key'], system['ids']['AUDITOR'], target)
+    request = _inspect(system)
+    _assert_error('VALIDATION_ERROR', 422, lambda: _decision(
+        system, request['request_id'], note='Reviewed abcdEFGH1234abcdEFGH'))
+    assert not [x for x in system['calls'] if x[0] == 'cloud']
+
+
 def test_duplicate_approval_409(system):
     request = _inspect(system)
     assert _decision(system, request['request_id'])['state'] == 'COMPLETED'
@@ -183,26 +193,26 @@ def test_idempotency_conflict(system):
 
 def test_policy_version_immutable(system):
     with db.transaction(system['path']) as conn:
-        old = policy.get_active(conn)
+        old = policy.get_active(conn, system['key'])
         document = {**old['document'], 'version': old['document']['version'] + 1}
         new = policy.create_policy(conn, system['key'], system['ids']['AUDITOR'], document)
-        assert new['id'] != old['id'] and policy.get_policy(conn, old['id'])['policy_hash'] == old['policy_hash']
+        assert new['id'] != old['id'] and policy.get_policy(conn, system['key'], old['id'])['policy_hash'] == old['policy_hash']
 
 
 def test_policy_switch_stale_409(system):
     request = _inspect(system)
-    with policy_egress_lock, db.transaction(system['path']) as conn:
+    with closing(db.connect(system['path'])) as conn:
         target = conn.execute("SELECT id FROM policies WHERE profile_name='Zero-Cloud-Sovereign'").fetchone()['id']
-        policy.activate_policy(conn, system['key'], system['ids']['AUDITOR'], target)
+    policy.activate_policy(system['path'], system['key'], system['ids']['AUDITOR'], target)
     _assert_error('POLICY_CHANGED', 409, lambda: _decision(system, request['request_id']))
     assert not [x for x in system['calls'] if x[0] == 'cloud']
     assert _decision(system, request['request_id'], approve=False)['state'] == 'REJECTED_BY_HUMAN'
 
 
 def test_sovereign_blocks(system):
-    with policy_egress_lock, db.transaction(system['path']) as conn:
+    with closing(db.connect(system['path'])) as conn:
         target = conn.execute("SELECT id FROM policies WHERE profile_name='Zero-Cloud-Sovereign'").fetchone()['id']
-        policy.activate_policy(conn, system['key'], system['ids']['AUDITOR'], target)
+    policy.activate_policy(system['path'], system['key'], system['ids']['AUDITOR'], target)
     request = _inspect(system)
     assert request['state'] == 'BLOCKED_POLICY' and request['reason_codes'] == ['cloud_egress_disabled']
     assert len([x for x in system['calls'] if x[0] == 'local']) == 1
@@ -211,7 +221,7 @@ def test_sovereign_blocks(system):
 
 def test_redact_only_policy_rejected(system):
     with closing(db.connect(system['path'])) as conn:
-        document = {**policy.get_active(conn)['document'], 'require_human_approval': 'REDACT_ONLY'}
+        document = {**policy.get_active(conn, system['key'])['document'], 'require_human_approval': 'REDACT_ONLY'}
     with pytest.raises(policy.PolicyError, match='UNSAFE_POLICY'):
         policy.normalize_document(document)
 
