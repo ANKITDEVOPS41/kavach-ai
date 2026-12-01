@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     kavach_host: str = "127.0.0.1"
     kavach_allow_container_bind: bool = False
     kavach_port: int = Field(default=8000, ge=1, le=65535)
-    ollama_timeout_s: float = Field(default=25, gt=0, le=120, allow_inf_nan=False)
+    ollama_timeout_s: float = Field(default=40, gt=0, le=120, allow_inf_nan=False)
     gemini_timeout_s: float = Field(default=30, gt=0, le=120, allow_inf_nan=False)
     approval_ttl_s: int = Field(default=300, ge=1, le=300)
     kavach_run_live: bool = False

@@ -406,3 +406,14 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
     return app
 
 
+_default_app: FastAPI | None = None
+
+
+async def app(scope, receive, send):
+    """Lazy ASGI entry point: configuration is read when the server starts."""
+    global _default_app
+    if _default_app is None:
+        _default_app = create_app()
+    await _default_app(scope, receive, send)
+
+

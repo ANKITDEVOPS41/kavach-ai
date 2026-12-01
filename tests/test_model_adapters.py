@@ -58,6 +58,8 @@ def test_ollama_fixed_request_and_transport(transport):
     assert body['model'] == 'qwen2.5:1.5b' and body['stream'] is False
     assert body['messages'][0]['content'] == ollama_client.SYSTEM
     assert body['messages'][1]['content'] == 'Public text'
+    assert body['keep_alive'] == '10m'
+    assert 'Example 1:' in body['messages'][0]['content'] and 'Example 2:' in body['messages'][0]['content'] and 'Example 3:' in body['messages'][0]['content']
     assert body['format']['properties']['risk']['enum'] == ['safe', 'sensitive', 'prohibited', 'uncertain']
     assert set(body['format']['properties']['detected_categories']['items']['enum']) == set(ollama_client.CATEGORIES)
     assert 'tools' not in body and body['options'] == {'temperature': 0, 'num_predict': 160}
@@ -65,9 +67,35 @@ def test_ollama_fixed_request_and_transport(transport):
     assert request.headers['accept-encoding'] == 'identity'
 
 
-@pytest.mark.parametrize('content', ['{"risk":"safe","risk":"safe","rationale":"x","detected_categories":[]}', '{broken', json.dumps({'risk': 'safe', 'rationale': 'x', 'detected_categories': [], 'extra': 1}), json.dumps({'risk': 'safe', 'rationale': 'x', 'detected_categories': ['EMAIL', 'EMAIL']})])
+@pytest.mark.parametrize('content', [
+    '{"risk":"safe","risk":"safe","rationale":"x","detected_categories":[]}',
+    '{broken',
+    json.dumps({'risk': 'safe', 'rationale': 'x', 'detected_categories': [], 'extra': 1}),
+    json.dumps({'risk': 'SAFE', 'rationale': 'x', 'detected_categories': []}),
+    json.dumps({'risk': 'safe', 'rationale': 'x', 'detected_categories': ['EMAIL', 'unknown']}),
+    json.dumps({'risk': 'safe', 'rationale': 'x', 'detected_categories': ['EMAIL', 123]}),
+    json.dumps({'risk': 'safe', 'rationale': 'x', 'detected_categories': 'EMAIL'}),
+    json.dumps({'risk': 'safe', 'rationale': None, 'detected_categories': []}),
+])
 def test_ollama_schema_rejects_invalid(transport, content):
     transport['handler'] = lambda _: _ollama(content)
+    with pytest.raises(ollama_client.LocalModelError):
+        ollama_client.classify_sync('Public text')
+
+
+def test_ollama_normalizes_known_categories_and_repeated_rationale(transport):
+    content = {'risk': 'safe', 'rationale': 'long explanation ' * 20,
+               'detected_categories': ['email', 'EMAIL', 'Email', 'account', 'ACCOUNT', 'PAN']}
+    transport['handler'] = lambda _: _ollama(json.dumps(content))
+    value = ollama_client.classify_sync('Public text')
+    assert value['risk'] == 'safe'
+    assert value['detected_categories'] == ['EMAIL', 'ACCOUNT', 'PAN']
+    assert value['rationale'] == content['rationale'][:200]
+
+
+def test_ollama_does_not_hide_invalid_unicode_beyond_rationale_limit(transport):
+    content = {'risk': 'safe', 'rationale': 'x' * 200 + '\ud800', 'detected_categories': []}
+    transport['handler'] = lambda _: _ollama(json.dumps(content))
     with pytest.raises(ollama_client.LocalModelError):
         ollama_client.classify_sync('Public text')
 
