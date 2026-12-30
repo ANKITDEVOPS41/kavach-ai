@@ -1,4 +1,6 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api/v1').replace(/\/$/, '');
+const base = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/+$/, '');
+export const API_BASE = base.endsWith('/api') ? base + '/v1'
+  : /^https?:\/\/[^/]+$/.test(base) ? base + '/api/v1' : base;
 
 export interface ErrorDetail { field: string; issue: string }
 export class ApiError extends Error {
@@ -34,6 +36,7 @@ export async function api<T>(token: string | null, path: string, options: Reques
       const envelope = data && typeof data === 'object' && 'error' in data ? (data as {error: {code?: string; message?: string; details?: ErrorDetail[]; request_id?: string}}).error : null;
       throw new ApiError(response.status, envelope?.code ?? 'REQUEST_ERROR', envelope?.message ?? 'The request could not be completed.', envelope?.details ?? [], envelope?.request_id);
     }
+    if (data === null) throw new ApiError(response.status, 'INVALID_RESPONSE', 'Expected JSON from the API. Check the API base URL.');
     return data as T;
   } catch (error) {
     if (error instanceof ApiError) throw error;

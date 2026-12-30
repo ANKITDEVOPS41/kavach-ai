@@ -214,6 +214,32 @@ def connect(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def extend_audit_events(conn: sqlite3.Connection) -> None:
+    # SQLite cannot widen an existing CHECK in place. Copy only the known v2
+    # layout inside the startup transaction, preserving signed bytes and IDs.
+    if not conn.in_transaction:
+        raise RuntimeError('audit extension requires a transaction')
+    old = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='audit_ledger'").fetchone()[0]
+    if "'PAYMENT_VERIFY'" in old:
+        return
+    schema = SCHEMA_PATH.read_text(encoding='utf-8')
+    ddl = schema[schema.index('CREATE TABLE IF NOT EXISTS audit_ledger'):schema.index('CREATE TABLE IF NOT EXISTS benchmark_runs')]
+    table, indexes = ddl.split(';', 1)
+    expected = table.replace(" IF NOT EXISTS", "").replace(",'PAYMENT_ISSUE','PAYMENT_VERIFY','PAYMENT_REVIEW'", "")
+    if old.split() != expected.split() or conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE tbl_name='audit_ledger' AND type IN ('trigger','index') "
+        "AND sql IS NOT NULL AND name NOT IN ('idx_audit_request','idx_audit_event')"
+    ).fetchone():
+        raise SchemaVersionError('Unrecognized v2 audit layout')
+    conn.execute(table.replace('IF NOT EXISTS audit_ledger', 'audit_ledger_extended'))
+    conn.execute('INSERT INTO audit_ledger_extended SELECT * FROM audit_ledger')
+    conn.execute('DROP TABLE audit_ledger')
+    conn.execute('ALTER TABLE audit_ledger_extended RENAME TO audit_ledger')
+    for statement in indexes.split(';'):
+        if statement.strip():
+            conn.execute(statement)
+
+
 def initialize(path: str | Path) -> None:
     """Initialize a new v2 DB; refuse unknown or partially initialized schemas.
 

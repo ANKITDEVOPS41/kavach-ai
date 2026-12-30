@@ -5,8 +5,8 @@ created here, and neither adapter runs while a SQLite write lock is held.
 """
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import contextmanager
+from functools import partial
 import hashlib
 import hmac
 import json
@@ -21,6 +21,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from app import db
+from app.adapters.classifier import Assessment
+from app.services import ollama_client
 from app.core import audit, dlp, injection
 from app.core.canonical import canonical_hash, canonical_json
 from app.core.crypto import key_id
@@ -74,6 +76,26 @@ def _classification(value: Any) -> str:
     return value['risk']
 
 
+def _assess(classifier, payload: str) -> Assessment:
+    """Shared concurrency and strict validation for inspections and benchmarks."""
+    if classifier is None:
+        return Assessment('unavailable', 'not-run')
+    with local_classification_slot():
+        started = time.monotonic_ns()
+        try:
+            result = classifier(payload)
+            if isinstance(result, Assessment):
+                return result
+            risk = _classification(result)
+        except Exception:
+            risk = 'unavailable'
+        # The standalone Ollama benchmark uses a directly bound adapter.
+        target = classifier.func if isinstance(classifier, partial) else classifier
+        if target is ollama_client.classify_sync:
+            return Assessment(risk, 'ollama', _ms(started))
+        return Assessment(risk, 'injected')
+
+
 def _proposal(value: Any, inventory: list[str], document: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != {'summary', 'action', 'preserved_tokens'}:
         raise ValueError('invalid proposal')
@@ -83,10 +105,10 @@ def _proposal(value: Any, inventory: list[str], document: dict[str, Any]) -> dic
             or len(tokens) > 64 or any(not isinstance(t, str) or not _TOKEN.fullmatch(t) for t in tokens)
             or len(set(tokens)) != len(tokens)):
         raise ValueError('invalid proposal')
-    actual = _TOKEN.findall(summary)
-    if actual != tokens or not set(tokens).issubset(set(inventory)):
+    if not set(tokens).issubset(inventory):
         raise ValueError('invalid placeholders')
-    if not dlp.residual_scan(summary, tokens, threshold=document['max_entropy_threshold'], strict_numeric=document['strict_numeric']):
+    if not dlp.residual_scan(summary, tokens, threshold=document['max_entropy_threshold'],
+                             strict_numeric=document['strict_numeric'], allow_repeats=True):
         raise ValueError('output contains sensitive data')
     if injection.detect_injection(summary, custom_keywords=document['custom_deny_keywords'], sensitive_detector=dlp.contains_sensitive):
         raise ValueError('output denied')
@@ -138,7 +160,14 @@ class Gateway:
             raise WorkflowError('POLICY_UNAVAILABLE', 503) from exc
 
     def _receipt(self, conn: sqlite3.Connection, row: sqlite3.Row, event: str, *, actor: sqlite3.Row | None = None,
-                 note_hash: str | None = None) -> dict[str, Any]:
+                 note_hash: str | None = None, classifier_mode: str | None = None) -> dict[str, Any]:
+        if event not in ('SUBMISSION', 'INSPECTION'):
+            # A later approval may follow a restart with a different active engine.
+            inspection = conn.execute(
+                "SELECT canonical_body FROM audit_ledger WHERE request_id=? AND event_type='INSPECTION'",
+                (row['id'],)).fetchone()
+            if inspection:
+                classifier_mode = json.loads(inspection['canonical_body']).get('classifier_mode')
         return audit.append_receipt(
             conn, self.key, event_type=event, actor_id=actor['id'] if actor else None,
             actor_role=actor['role'] if actor else 'SYSTEM', request_id=row['id'],
@@ -147,7 +176,7 @@ class Gateway:
             payload_hash=row['payload_hash'], output_hash=row['output_hash'],
             cloud_called=bool(row['cloud_attempted']), provider_response_received=bool(row['provider_response_received']),
             latency_breakdown_ms=json.loads(row['latency_json']), review_note_hash=note_hash,
-            state=row['state'], timestamp_ns=self.now_ms() * 1_000_000,
+            state=row['state'], timestamp_ns=self.now_ms() * 1_000_000, classifier_mode=classifier_mode,
         )
 
     @staticmethod
@@ -257,6 +286,7 @@ class Gateway:
         timings: dict[str, int | None] = {name: None for name in audit.LATENCY_FIELDS}
         state, decision, reasons, payload, spans, redactions, risk = 'INTERNAL_ERROR', 'BLOCK', ['inspection_error'], None, [], {}, None
         busy = False
+        classifier_mode = 'not-run'
         try:
             stage = time.monotonic_ns()
             document = policy['document']
@@ -272,15 +302,9 @@ class Gateway:
             else:
                 payload = found.sanitized_payload
                 try:
-                    with local_classification_slot():
-                        stage = time.monotonic_ns()
-                        try:
-                            if self.classifier is None:
-                                raise RuntimeError('classifier unavailable')
-                            risk = _classification(self.classifier(payload))
-                        except Exception:
-                            risk = 'unavailable'
-                        timings['ollama_ms'] = _ms(stage)
+                    assessment = _assess(self.classifier, payload)
+                    risk, classifier_mode = assessment.risk, assessment.mode
+                    timings['ollama_ms'] = assessment.ollama_ms
                 except ClassificationBusy:
                     busy = True
                     state, decision, reasons, payload = 'INTERNAL_ERROR', 'BLOCK', ['busy'], None
@@ -307,7 +331,7 @@ class Gateway:
             if result.rowcount != 1:
                 raise WorkflowError('INVALID_STATE', 409)
             row = self._row(conn, request_id)
-            self._receipt(conn, row, 'INSPECTION', actor=actor)
+            self._receipt(conn, row, 'INSPECTION', actor=actor, classifier_mode=classifier_mode)
             view = self._view(conn, row)
         if state == 'INTERNAL_ERROR':
             raise WorkflowError('BUSY' if busy else 'INTERNAL_ERROR', 503)

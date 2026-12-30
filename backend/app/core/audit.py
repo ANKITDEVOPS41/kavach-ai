@@ -5,6 +5,7 @@ Independent retention of a signed checkpoint is required to detect truncation.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import re
@@ -20,19 +21,30 @@ GENESIS = '0' * 64
 LATENCY_FIELDS = ('preprocess_ms', 'ollama_ms', 'policy_ms', 'total_inspection_ms', 'cloud_ms', 'output_guard_ms')
 BODY_FIELDS = {'seq', 'request_id', 'event_type', 'actor_id', 'actor_role', 'policy_id', 'policy_hash', 'decision', 'reason_codes', 'redactions', 'payload_hash', 'output_hash', 'cloud_called', 'provider_response_received', 'latency_breakdown_ms', 'timestamp_ns', 'previous_hash', 'key_id', 'review_note_hash', 'state'}
 HASH_RE = re.compile(r'^[a-f0-9]{64}$')
-EVENTS = {'SUBMISSION', 'INSPECTION', 'APPROVAL', 'REJECTION', 'EXPIRATION', 'CLOUD_INTENT', 'CLOUD_EXECUTION', 'RECOVERY', 'POLICY_UPDATE', 'POLICY_ACTIVATION', 'DEMO_ROLE_SWITCH', 'BENCHMARK_COMPLETION'}
+EVENTS = {'SUBMISSION', 'INSPECTION', 'APPROVAL', 'REJECTION', 'EXPIRATION', 'CLOUD_INTENT', 'CLOUD_EXECUTION', 'RECOVERY', 'POLICY_UPDATE', 'POLICY_ACTIVATION', 'DEMO_ROLE_SWITCH', 'BENCHMARK_COMPLETION','PAYMENT_ISSUE','PAYMENT_VERIFY','PAYMENT_REVIEW'}
 STATES = {'SUBMITTED', 'BLOCKED_PRECHECK', 'BLOCKED_LOCAL_AI', 'BLOCKED_POLICY', 'PENDING_APPROVAL', 'REJECTED_BY_HUMAN', 'EXPIRED', 'APPROVED_ROUTING', 'COMPLETED', 'BLOCKED_OUTPUT_GUARDRAIL', 'CLOUD_ERROR', 'INTERNAL_ERROR'}
 CATEGORIES = {'AADHAAR', 'ACCOUNT', 'AWS_KEY', 'CARD', 'EMAIL', 'ENTROPY_SECRET', 'GITHUB_PAT', 'GOOGLE_KEY', 'IBAN', 'JWT', 'LABELED_SECRET', 'PAN', 'PHONE_IN', 'PRIVATE_KEY', 'SSN', 'UPI'}
 
 
+MAX_ENTRIES = 100_000
+
+
+class AuditCapacityReached(RuntimeError):
+    '''Refuse the whole business transaction when the ledger is full.'''
+
+
 def _validate_body(body: dict[str, Any]) -> None:
-    if not isinstance(body, dict) or set(body) != BODY_FIELDS:
+    if not isinstance(body, dict) or set(body) - {'classifier_mode'} != BODY_FIELDS:
         raise ValueError('receipt fields')
+    if 'classifier_mode' in body and body['classifier_mode'] not in {'deterministic-edge','ollama','hybrid','injected','not-run'}:
+        raise ValueError('receipt classifier')
     if type(body['seq']) is not int or body['seq'] < 1 or body['event_type'] not in EVENTS:
         raise ValueError('receipt sequence or event')
     if body['actor_role'] not in {'EMPLOYEE', 'APPROVER', 'AUDITOR', 'SYSTEM'}:
         raise ValueError('receipt actor role')
-    if body['decision'] not in {None, 'ALLOW', 'REDACT', 'BLOCK'} or body['state'] not in STATES | {None}:
+    decisions = ({None, 'ALLOW', 'STEP_UP_HOLD', 'HARD_BLOCK'} if body['event_type'].startswith('PAYMENT_')
+                 else {None, 'ALLOW', 'REDACT', 'BLOCK'})
+    if body['decision'] not in decisions or body['state'] not in STATES | {None}:
         raise ValueError('receipt state')
     for name in ('request_id', 'actor_id', 'policy_id'):
         value = body[name]
@@ -62,18 +74,20 @@ def _validate_body(body: dict[str, Any]) -> None:
     canonical_receipt(body)
 
 
-def append_receipt(conn: sqlite3.Connection, private_key: Ed25519PrivateKey, *, event_type: str, actor_role: str = 'SYSTEM', request_id: str | None = None, actor_id: str | None = None, policy_id: str | None = None, policy_hash: str | None = None, decision: str | None = None, reason_codes: list[str] | None = None, redactions: dict[str, int] | None = None, payload_hash: str | None = None, output_hash: str | None = None, cloud_called: bool = False, provider_response_received: bool = False, latency_breakdown_ms: dict[str, int | None] | None = None, review_note_hash: str | None = None, state: str | None = None, timestamp_ns: int | None = None) -> dict[str, Any]:
+def append_receipt(conn: sqlite3.Connection, private_key: Ed25519PrivateKey, *, event_type: str, actor_role: str = 'SYSTEM', request_id: str | None = None, actor_id: str | None = None, policy_id: str | None = None, policy_hash: str | None = None, decision: str | None = None, reason_codes: list[str] | None = None, redactions: dict[str, int] | None = None, payload_hash: str | None = None, output_hash: str | None = None, cloud_called: bool = False, provider_response_received: bool = False, latency_breakdown_ms: dict[str, int | None] | None = None, review_note_hash: str | None = None, state: str | None = None, timestamp_ns: int | None = None, classifier_mode: str | None = None) -> dict[str, Any]:
     if not conn.in_transaction:
         raise RuntimeError('audit append requires caller transaction')
     last = conn.execute('SELECT seq,receipt_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1').fetchone()
-    if last and last['seq'] >= 100000:
-        raise RuntimeError('audit capacity reached')
+    if last and last['seq'] >= MAX_ENTRIES:
+        raise AuditCapacityReached('audit capacity reached')
     timings = {name: None for name in LATENCY_FIELDS}
     if latency_breakdown_ms is not None:
         if not set(latency_breakdown_ms).issubset(timings):
             raise ValueError('unknown latency field')
         timings.update(latency_breakdown_ms)
     body = {'seq': last['seq'] + 1 if last else 1, 'request_id': request_id, 'event_type': event_type, 'actor_id': actor_id, 'actor_role': actor_role, 'policy_id': policy_id, 'policy_hash': policy_hash, 'decision': decision, 'reason_codes': sorted(set(reason_codes or [])), 'redactions': redactions or {}, 'payload_hash': payload_hash, 'output_hash': output_hash, 'cloud_called': cloud_called, 'provider_response_received': provider_response_received, 'latency_breakdown_ms': timings, 'timestamp_ns': str(time.time_ns() if timestamp_ns is None else timestamp_ns), 'previous_hash': last['receipt_hash'] if last else GENESIS, 'key_id': key_id(private_key.public_key()), 'review_note_hash': review_note_hash, 'state': state}
+    if classifier_mode is not None:
+        body['classifier_mode'] = classifier_mode
     _validate_body(body)
     encoded = canonical_receipt(body)
     digest = hashlib.sha256(encoded.encode('utf-8')).hexdigest()
@@ -98,31 +112,43 @@ def _result(valid: bool, verified: int, total: int, head: str, seq: int | None =
     return {'valid': valid, 'verified_entries': verified, 'total_entries': total, 'head_hash': head, 'first_broken_seq': seq, 'failure_type': findings[0] if findings else None, 'findings': findings}
 
 
+_INDEXED_FIELDS = ('seq', 'request_id', 'event_type', 'actor_id', 'policy_id', 'timestamp_ns', 'previous_hash', 'key_id')
+
+
+@lru_cache(maxsize=4096)
+def _verified_body(public_raw: bytes, encoded: str, recorded_hash: str, signature: str):
+    """Memoize only exact immutable signed inputs. Always recheck order, links and SQL metadata."""
+    key = Ed25519PublicKey.from_public_bytes(public_raw)
+    body = _json_unique(encoded)
+    _validate_body(body)
+    canonical = canonical_receipt(body)
+    digest = hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+    flags = []
+    if encoded != canonical or digest != recorded_hash:
+        flags.append('HASH_MISMATCH')
+    if (not verify_hash(key, RECEIPT_DOMAIN, digest, signature)
+            or (digest != recorded_hash and not verify_hash(key, RECEIPT_DOMAIN, recorded_hash, signature))):
+        flags.append('INVALID_SIGNATURE')
+    return tuple(body[name] for name in _INDEXED_FIELDS), body['previous_hash'], tuple(flags)
+
+
 def _verify_rows(rows: list[Any], public_key: Ed25519PublicKey, *, indexed: bool) -> dict[str, Any]:
     head = GENESIS
     trusted_id = key_id(public_key)
+    raw = public_bytes(public_key)
     order = ('SEQUENCE_GAP', 'HASH_MISMATCH', 'PREV_LINK_BROKEN', 'INVALID_SIGNATURE', 'METADATA_MISMATCH')
     for index, row in enumerate(rows, 1):
         try:
-            encoded = row['canonical_body']
-            body = _json_unique(encoded)
-            _validate_body(body)
-            canonical = canonical_receipt(body)
-            digest = hashlib.sha256(canonical.encode('utf-8')).hexdigest()
-        except (ValueError, TypeError, KeyError, UnicodeError):
+            metadata, previous, findings = _verified_body(
+                raw, row['canonical_body'], row['receipt_hash'], row['ed25519_signature'])
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             return _result(False, index - 1, len(rows), head, index, ['MALFORMED_RECEIPT'])
-        flags = set()
-        if body['seq'] != index or (indexed and row['seq'] != index):
+        flags = set(findings)
+        if metadata[0] != index or (indexed and row['seq'] != index):
             flags.add('SEQUENCE_GAP')
-        if encoded != canonical or digest != row['receipt_hash']:
-            flags.add('HASH_MISMATCH')
-        if body['previous_hash'] != head:
+        if previous != head:
             flags.add('PREV_LINK_BROKEN')
-        if not verify_hash(public_key, RECEIPT_DOMAIN, row['receipt_hash'], row['ed25519_signature']) or not verify_hash(public_key, RECEIPT_DOMAIN, digest, row['ed25519_signature']):
-            flags.add('INVALID_SIGNATURE')
-        if body['key_id'] != trusted_id:
-            flags.add('METADATA_MISMATCH')
-        if indexed and any(row[name] != body[name] for name in ('seq', 'request_id', 'event_type', 'actor_id', 'policy_id', 'timestamp_ns', 'previous_hash', 'key_id')):
+        if metadata[-1] != trusted_id or (indexed and tuple(row[name] for name in _INDEXED_FIELDS) != metadata):
             flags.add('METADATA_MISMATCH')
         if flags:
             return _result(False, index - 1, len(rows), head, index, [v for v in order if v in flags])

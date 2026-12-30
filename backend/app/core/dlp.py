@@ -292,12 +292,15 @@ def _merge(candidates: list[_Candidate]) -> list[_Candidate]:
     return merged
 
 
-def residual_scan(text: str, minted_tokens: list[str], *, threshold: float = 3.8, strict_numeric: bool = False) -> bool:
+def residual_scan(text: str, minted_tokens: list[str], *, threshold: float = 3.8, strict_numeric: bool = False,
+                  allow_repeats: bool = False) -> bool:
     """Return true only if the candidate contains exactly the minted placeholders and no findings."""
     try:
         matches = list(_PLACEHOLDER.finditer(text, timeout=_TIMEOUT))
         found = [m.group() for m in matches]
-        if Counter(found) != Counter(minted_tokens) or len(set(minted_tokens)) != len(minted_tokens):
+        if len(set(minted_tokens)) != len(minted_tokens) or set(found) != set(minted_tokens):
+            return False
+        if not allow_repeats and len(found) != len(minted_tokens):
             return False
         masked = list(text)
         for match in matches:

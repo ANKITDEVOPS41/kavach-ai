@@ -101,12 +101,13 @@ class Latency(Strict):
 class ReceiptBody(Strict):
     seq: int = Field(ge=1)
     request_id: Id | None
-    event_type: Literal['SUBMISSION','INSPECTION','APPROVAL','REJECTION','EXPIRATION','CLOUD_INTENT','CLOUD_EXECUTION','RECOVERY','POLICY_UPDATE','POLICY_ACTIVATION','DEMO_ROLE_SWITCH','BENCHMARK_COMPLETION']
+    event_type: Literal['SUBMISSION','INSPECTION','APPROVAL','REJECTION','EXPIRATION','CLOUD_INTENT','CLOUD_EXECUTION','RECOVERY','POLICY_UPDATE','POLICY_ACTIVATION','DEMO_ROLE_SWITCH','BENCHMARK_COMPLETION','PAYMENT_ISSUE','PAYMENT_VERIFY','PAYMENT_REVIEW']
     actor_id: Id | None
     actor_role: Literal['EMPLOYEE','APPROVER','AUDITOR','SYSTEM']
     policy_id: Id | None
     policy_hash: Hash | None
-    decision: Decision | None
+    classifier_mode: Literal['deterministic-edge','ollama','hybrid','injected','not-run'] | None = None
+    decision: Decision | Literal['HARD_BLOCK','STEP_UP_HOLD'] | None
     reason_codes: list[str]
     redactions: dict[Category, Annotated[int, Field(ge=1)]]
     payload_hash: Hash | None

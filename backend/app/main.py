@@ -5,7 +5,10 @@ import asyncio
 from contextlib import asynccontextmanager, closing
 import ipaddress
 import json
+import os
+import re
 import secrets
+import threading
 import sqlite3
 import time
 from functools import partial
@@ -15,15 +18,39 @@ from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
 from app import db
-from app.config import Settings
+from app.config import REPO_ROOT, Settings
 from app.core import audit, auth, policy
 from app.core.crypto import b64url, key_id, load_or_create_key, public_bytes
 from app.models.schemas import (AuthResponse, BenchmarkInput, Inspect, Login, PolicyImport,
                                 RequestView, RestoreInput, Review, RoleSwitch, TamperInput, UserView)
 from app.services.gateway import Gateway, WorkflowError
+
+
+def _cached_probe(probe):
+    """Share one successful probe per five seconds across worker threads."""
+    lock = threading.Lock()
+    expires = 0.0
+    result = None
+
+    def read():
+        nonlocal expires, result
+        with lock:
+            if time.monotonic() >= expires:
+                result = probe()
+                expires = time.monotonic() + 5
+            return result
+    return read
+
+
+def _loopback(request: Request) -> bool:
+    try:
+        return bool(request.client and ipaddress.ip_address(request.client.host).is_loopback)
+    except ValueError:
+        return False
 
 
 class APIError(Exception):
@@ -49,7 +76,9 @@ class RequestBoundary:
         origin = next((value.decode('latin1') for key, value in scope.get('headers', []) if key.lower() == b'origin'), None)
         early_headers = {'X-Request-ID':request_id, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff',
                          'X-Frame-Options':'DENY', 'Referrer-Policy':'no-referrer'}
-        if origin and origin not in scope['app'].state.allowed_origins:
+        state = scope['app'].state
+        if (origin and origin not in state.allowed_origins
+                and not (state.origin_pattern and state.origin_pattern.fullmatch(origin))):
             response = _failure('FORBIDDEN', 403, request_id, 'Origin is not allowed', headers=early_headers)
             return await response(scope, receive, send)
         if origin:
@@ -89,11 +118,15 @@ class RequestBoundary:
 def create_app(settings: Settings | None = None, *, classifier=None, cloud=None, cloud_ready=None) -> FastAPI:
     """Optional injected adapters exist for controlled tests, never HTTP selection."""
     settings = settings or Settings()
+    from app.payments import expire_holds, init_payments, register_payments
     limiter = auth.LoginLimiter()
+    # Anonymous judge roles must never spend an operator's cloud credentials.
+    cloud_secret = '' if settings.kavach_demo_mode else settings.gemini_api_key.get_secret_value().strip()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        from app.services import ollama_client, gemini_client
+        from app.adapters.classifier import build_classifier
+        from app.services import gemini_client
         from app.services.benchmarks import BenchmarkService
         from app.services.tamper import TamperLab
 
@@ -108,24 +141,16 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
                 except policy.PolicyError:
                     integrity_ok = False
             if integrity_ok:
+                db.extend_audit_events(conn)
+                init_payments(conn)
                 policy.seed_profiles(conn, signing_key)
-                credentials = auth.seed_demo_users(conn, signing_key, enabled=settings.kavach_demo_mode)
-            else:
-                # Keep authentication and audit read/verify available for incident
-                # investigation. All governance writes still verify the ledger.
-                credentials = {}
-        for email, password in credentials.items():
-            print(f'Demo account {email}: {password}', flush=True)
+                auth.seed_demo_users(conn, signing_key, enabled=settings.kavach_demo_mode)
         demo_token = secrets.token_urlsafe(32) if settings.kavach_demo_mode else ''
-        if demo_token:
-            print(f'Demo switch token: {demo_token}', flush=True)
-        local_call = classifier if classifier is not None else partial(
-            ollama_client.classify_sync, base_url=settings.ollama_base_url, model=settings.ollama_model,
-            timeout_s=settings.ollama_timeout_s, allowed_hosts=tuple(settings.ollama_allowed_hosts.split(',')))
+        local_call = classifier if classifier is not None else build_classifier(settings)
         cloud_call = cloud if cloud is not None else partial(
-            gemini_client.generate_sync, api_key=settings.gemini_api_key.get_secret_value(),
+            gemini_client.generate_sync, api_key=cloud_secret,
             model=settings.gemini_model, timeout_s=settings.gemini_timeout_s)
-        ready = cloud_ready if cloud_ready is not None else lambda: bool(settings.gemini_api_key.get_secret_value())
+        ready = cloud_ready if cloud_ready is not None else lambda: bool(cloud_secret)
         gateway = Gateway(settings.kavach_db_path, signing_key, settings.jwt_secret_bytes,
                           classifier=local_call, cloud=cloud_call, cloud_ready=ready, ttl_seconds=settings.approval_ttl_s)
         if integrity_ok:
@@ -144,8 +169,9 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
                 await asyncio.sleep(15)
                 try:
                     await asyncio.to_thread(gateway.expire)
+                    await asyncio.to_thread(expire_holds, settings.kavach_db_path, signing_key)
                     await asyncio.to_thread(tamper.sweep_expired)
-                except (WorkflowError, sqlite3.Error):
+                except (WorkflowError, policy.PolicyError, sqlite3.Error, audit.AuditCapacityReached):
                     # Mutations remain fail-closed; a later sweep can retry.
                     continue
         task = asyncio.create_task(sweep())
@@ -159,11 +185,24 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
                 pass
             tamper.close()
 
-    app = FastAPI(title='KAVACH AI', version='2.0', lifespan=lifespan)
-    app.state.allowed_origins = set(settings.origin_list)
-    app.add_middleware(CORSMiddleware, allow_origins=settings.origin_list, allow_credentials=False,
+    app = FastAPI(title='KAVACH AI', version='2.5', lifespan=lifespan)
+    origins = settings.origin_list
+    if settings.kavach_serve_frontend:
+        render_origin = os.getenv('RENDER_EXTERNAL_URL', '').rstrip('/')
+        if re.fullmatch(r'https://[a-zA-Z0-9-]+\.onrender\.com', render_origin):
+            origins.append(render_origin)
+        if not settings.kavach_allow_container_bind:
+            origins.extend(f'http://{host}:{settings.kavach_port}' for host in ('localhost', '127.0.0.1'))
+    app.state.allowed_origins = set(origins)
+    previews = r'https://[a-zA-Z0-9-]+\.vercel\.app' if settings.kavach_allow_vercel_previews else None
+    app.state.origin_pattern = re.compile(previews) if previews else None
+    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_origin_regex=previews, allow_credentials=False,
                        allow_methods=['GET','POST'], allow_headers=['Authorization','Content-Type','Idempotency-Key','X-Demo-Token'])
     app.add_middleware(RequestBoundary)
+
+    @app.exception_handler(audit.AuditCapacityReached)
+    async def capacity_error(request: Request, exc: audit.AuditCapacityReached):
+        return _failure('CAPACITY_REACHED', 503, request.state.request_id, 'Audit ledger capacity reached')
 
     @app.exception_handler(APIError)
     async def api_error(request: Request, exc: APIError):
@@ -207,7 +246,14 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
         if not authorization or not authorization.startswith('Bearer '):
             raise APIError('INVALID_TOKEN', 401, 'Authentication required')
         with closing(db.connect(settings.kavach_db_path)) as conn:
-            return auth.authenticate_token(conn, settings.jwt_secret_bytes, authorization[7:])
+            user = auth.authenticate_token(conn, settings.jwt_secret_bytes, authorization[7:])
+            if user['is_demo'] and not demo_available(conn):
+                raise APIError('DEMO_DISABLED', 403, 'Demo access is disabled')
+            return user
+
+    def demo_available(conn):
+        return settings.kavach_demo_mode and not conn.execute(
+            'SELECT 1 FROM users WHERE is_demo=0 LIMIT 1').fetchone()
 
     def roles(*allowed):
         def require(user=Depends(current)):
@@ -219,32 +265,67 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
     auditor = roles('AUDITOR')
     approver = roles('APPROVER')
 
+    register_payments(app, current)
+
+    @_cached_probe
+    def database_probe():
+        with closing(db.connect(settings.kavach_db_path)) as conn:
+            conn.execute('SELECT singleton FROM settings').fetchone()
+        return {'status': 'ok'}
+
     @app.get('/healthz')
     def healthz(request: Request):
-        try:
-            if not request.client or not ipaddress.ip_address(request.client.host).is_loopback:
-                raise APIError('FORBIDDEN', 403, 'Access denied')
-            with closing(db.connect(settings.kavach_db_path)) as conn:
-                conn.execute('SELECT 1').fetchone()
-            return {'status':'ok'}
-        except ValueError as exc:
-            raise APIError('FORBIDDEN', 403, 'Access denied') from exc
+        if not settings.kavach_allow_container_bind and not _loopback(request):
+            raise APIError('FORBIDDEN', 403, 'Access denied')
+        return database_probe()
+
+    @app.get('/api/v1/auth/demo-status')
+    def demo_status(request: Request):
+        with closing(db.connect(settings.kavach_db_path)) as conn:
+            enabled = demo_available(conn)
+        return {'enabled': enabled, 'tamper_enabled': enabled and settings.kavach_enable_tamper_demo and _loopback(request)}
+
+    @app.post('/api/v1/auth/demo-launch')
+    def demo_launch(body: RoleSwitch, request: Request):
+        if not settings.kavach_demo_mode:
+            raise APIError('DEMO_DISABLED', 403, 'Demo access is disabled')
+        with db.transaction(settings.kavach_db_path) as conn:
+            # Never offer anonymous role selection on a mixed real/demo ledger.
+            if not demo_available(conn):
+                raise APIError('DEMO_DISABLED', 403, 'Use a dedicated demo database')
+            row = conn.execute('SELECT id,email,role,is_demo FROM users WHERE role=? AND email=? AND enabled=1 AND is_demo=1',
+                               (body.role, auth.DEMO_IDENTITIES[body.role])).fetchone()
+            if not row:
+                raise APIError('DEMO_DISABLED', 403, 'Demo identity unavailable')
+            policy.require_valid_audit(conn, app.state.key)
+            audit.append_receipt(conn, app.state.key, event_type='DEMO_ROLE_SWITCH',
+                                 actor_id=row['id'], actor_role=body.role, reason_codes=['demo_launch'])
+            user = dict(row)
+            user['is_demo'] = True
+            return {'user': user, 'access_token': auth.issue_token(settings.jwt_secret_bytes, user),
+                    'token_type': 'bearer', 'expires_in': 900,
+                    'demo_token': app.state.demo_token if _loopback(request) else ''}
 
     @app.post('/api/v1/auth/login', response_model=AuthResponse)
     def login(body: Login, request: Request):
         with closing(db.connect(settings.kavach_db_path)) as conn:
-            return auth.login(conn, settings.jwt_secret_bytes, body.email, body.password,
-                              request.client.host if request.client else '', limiter)
+            session = auth.login(conn, settings.jwt_secret_bytes, body.email, body.password,
+                                 request.client.host if request.client else '', limiter)
+            if session['user']['is_demo'] and not demo_available(conn):
+                raise APIError('DEMO_DISABLED', 403, 'Demo access is disabled')
+            return session
 
     @app.get('/api/v1/auth/me', response_model=UserView)
     def me(user=Depends(current)):
         return user
 
-    @app.get('/api/v1/health')
-    def health(user=Depends(current)):
+    @_cached_probe
+    def service_probe():
         from app.services.ollama_client import health as ollama_health
-        local_status = asyncio.run(ollama_health(base_url=settings.ollama_base_url, model=settings.ollama_model,
-                                                allowed_hosts=tuple(settings.ollama_allowed_hosts.split(','))))
+        local_status = 'DISABLED'
+        if settings.kavach_classifier_mode != 'deterministic' or classifier is not None:
+            local_status = asyncio.run(ollama_health(base_url=settings.ollama_base_url, model=settings.ollama_model,
+                                                    allowed_hosts=tuple(settings.ollama_allowed_hosts.split(','))))
         with closing(db.connect(settings.kavach_db_path)) as conn:
             result = audit.verify_ledger(conn, app.state.key.public_key())
             try:
@@ -253,12 +334,18 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
                 active = None
             last = conn.execute("SELECT state,updated_at_ms FROM requests WHERE cloud_attempted=1 AND state IN ('COMPLETED','BLOCKED_OUTPUT_GUARDRAIL','CLOUD_ERROR') ORDER BY updated_at_ms DESC,id DESC LIMIT 1").fetchone()
         return {'fastapi':'ONLINE' if active else 'DEGRADED', 'ollama':{'status':local_status,'model':settings.ollama_model},
-                'gemini':{'configuration':'CONFIGURED' if settings.gemini_api_key.get_secret_value() else 'MISSING',
+                'gemini':{'configuration':'CONFIGURED' if cloud_secret else 'MISSING',
                           'last_attempt':('SUCCESS' if last['state'] == 'COMPLETED' else 'ERROR') if last else 'NOT_RUN',
                           'last_attempt_at_ms':last['updated_at_ms'] if last else None,'model':settings.gemini_model},
                 'audit':{'status':'VERIFIED' if result['valid'] else 'TAMPERED','verified_entries':result['verified_entries']},
                 'active_policy_id':active['id'] if active else None,'demo_mode':settings.kavach_demo_mode,
-                'tamper_demo_enabled':settings.kavach_enable_tamper_demo,'server_time_ms':time.time_ns() // 1_000_000}
+                'classifier_mode': ('deterministic-edge' if settings.kavach_classifier_mode == 'deterministic'
+                                    else settings.kavach_classifier_mode)}
+
+    @app.get('/api/v1/health')
+    def health(request: Request, user=Depends(current)):
+        return {**service_probe(), 'tamper_demo_enabled': settings.kavach_enable_tamper_demo and _loopback(request),
+                'server_time_ms': time.time_ns() // 1_000_000}
 
     @app.post('/api/v1/auth/demo-switch', response_model=AuthResponse)
     def switch(body: RoleSwitch, request: Request, user=Depends(current), x_demo_token: str = Header(default='')):
@@ -268,8 +355,8 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
                                     expected_demo_token=app.state.demo_token,
                                     client_host=request.client.host if request.client else '')
 
-    @app.post('/api/v1/gateway/inspect', response_model=RequestView)
-    @app.post('/v1/gateway/inspect-and-route', response_model=RequestView)
+    @app.post('/api/v1/gateway/inspect', response_model=RequestView, response_model_exclude_unset=True)
+    @app.post('/v1/gateway/inspect-and-route', response_model=RequestView, response_model_exclude_unset=True)
     def inspect(body: Inspect, response: Response, user=Depends(current), idempotency_key: str = Header(alias='Idempotency-Key')):
         result, replayed = app.state.gateway.inspect(user['id'], body.text, idempotency_key)
         response.status_code = 200 if replayed else 201
@@ -284,7 +371,7 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
             rows = conn.execute('SELECT * FROM requests' + where + ' ORDER BY created_at_ms DESC,id LIMIT ? OFFSET ?', args + (limit,offset)).fetchall()
             return {'items':[app.state.gateway._view(conn, row) for row in rows], 'total':total, 'offset':offset, 'limit':limit}
 
-    @app.get('/api/v1/gateway/requests/{request_id}', response_model=RequestView)
+    @app.get('/api/v1/gateway/requests/{request_id}', response_model=RequestView, response_model_exclude_unset=True)
     def request_detail(request_id: str, user=Depends(current)):
         return app.state.gateway.get_request(user['id'], request_id)
 
@@ -292,7 +379,7 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
     def pending(offset: int = Query(0,ge=0), limit: int = Query(25,ge=1,le=100), user=Depends(approver)):
         return app.state.gateway.pending(user['id'], offset, limit)
 
-    @app.post('/api/v1/approvals/{request_id}/decision', response_model=RequestView)
+    @app.post('/api/v1/approvals/{request_id}/decision', response_model=RequestView, response_model_exclude_unset=True)
     def decide(request_id: str, body: Review, user=Depends(approver)):
         return app.state.gateway.decide(user['id'], request_id, body.approve, body.note)
 
@@ -402,6 +489,22 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
     @app.post('/api/v1/demo/restore-tamper')
     def restore(body: RestoreInput, request: Request, user=Depends(auditor), x_demo_token: str = Header(default='')):
         return app.state.tamper.restore(user['id'], x_demo_token, request.client.host if request.client else '', body.session_id)
+
+    if settings.kavach_serve_frontend:
+        dist = REPO_ROOT / 'frontend' / 'dist'
+        if (dist / 'index.html').is_file():
+            assets = StaticFiles(directory=dist)
+
+            @app.get('/{path:path}', include_in_schema=False)
+            async def console(path: str, request: Request):
+                if path.split('/', 1)[0] in {'api', 'v1', 'healthz'} or '..' in path.split('/'):
+                    raise HTTPException(404)
+                try:
+                    return await assets.get_response(path or 'index.html', request.scope)
+                except HTTPException as exc:
+                    if exc.status_code != 404 or '.' in path.rsplit('/', 1)[-1] or path.startswith('assets/'):
+                        raise
+                    return await assets.get_response('index.html', request.scope)
 
     return app
 

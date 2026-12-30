@@ -70,7 +70,7 @@ try {
     if (-not $healthy) { throw 'Backend health check failed. Check the service output above.' }
     Write-Host 'Console: http://127.0.0.1:5173'
     Write-Host 'API documentation: http://127.0.0.1:8000/docs'
-    Write-Host 'New demo account passwords are printed once when created; the demo token is printed at each startup. Press Ctrl+C to stop.'
+    Write-Host 'In demo mode, select a role on the sign-in screen. Press Ctrl+C to stop.'
     while ($backendJob.State -eq 'Running' -and $frontendJob.State -eq 'Running') {
         Receive-Job -Job $backendJob -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
         Receive-Job -Job $frontendJob -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }

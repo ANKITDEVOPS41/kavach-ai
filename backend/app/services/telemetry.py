@@ -22,10 +22,13 @@ def summary(path, actor_id: str) -> dict:
         rows = conn.execute("SELECT canonical_body FROM audit_ledger WHERE event_type='INSPECTION' ORDER BY seq").fetchall()
         distribution = {'ALLOW': 0, 'REDACT': 0, 'BLOCK': 0}
         categories: dict[str, int] = {}
+        classifier_modes: dict[str, int] = {}
         samples = {field: [] for field in LATENCY_FIELDS}
         attacks = withheld = 0
         for row in rows:
             body = json.loads(row['canonical_body'])
+            engine = body.get('classifier_mode', 'unrecorded')
+            classifier_modes[engine] = classifier_modes.get(engine, 0) + 1
             decision = body['decision']
             if decision in distribution:
                 distribution[decision] += 1
@@ -44,6 +47,7 @@ def summary(path, actor_id: str) -> dict:
                 'pii_entities_redacted': sum(count for cat, count in categories.items() if cat in _IDENTITY),
                 'cloud_calls_prevented_preapproval': withheld,
                 'mean_local_inspection_ms': means['total_inspection_ms'],
+                'classifier_modes': classifier_modes,
                 'decision_distribution': distribution, 'latency_stage_mean_ms': means,
                 'redacted_categories': categories, 'generated_at_ms': time.time_ns() // 1_000_000}
     finally:

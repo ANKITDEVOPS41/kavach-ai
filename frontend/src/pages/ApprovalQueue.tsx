@@ -4,6 +4,7 @@ import { api, ApiError } from '../api/client';
 import type { Page, PolicyView, RequestView } from '../api/types';
 import { useAuth } from '../store/AuthContext';
 import DecisionCard, { useServerClock } from '../components/DecisionCard';
+import { PaymentQueue } from '../components/PaymentReview';
 import ReceiptDrawer from '../components/ReceiptDrawer';
 import '../inspector.css';
 
@@ -80,6 +81,7 @@ export default function ApprovalQueue() {
   const canReview = selected?.state === 'PENDING_APPROVAL' && !busy && !uncertain && !expired && !selfReview && note.trim().length >= 10 && note.trim().length <= 300;
   return <main className="page ic-page">
     <header className="ic-page-header"><div><h1>Approval Control Center</h1><p>Review the exact sanitized payload before authorizing a cloud request.</p></div><span className="ic-header-tag"><ClipboardCheck size={15}/> {page ? `${page.total} pending` : 'Loading inbox'}</span></header>
+    <PaymentQueue/>
     <div className="ic-separation"><LockKeyhole size={17}/><div><strong>Separation of duties</strong><span>Requests require a different authenticated reviewer. Original employee text is not available here.</span></div></div>
     {error && <div className="error" role="alert">{error}</div>}
     {listError && <div className="error" role="status">{listError}</div>}

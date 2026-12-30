@@ -11,7 +11,7 @@ export default function PipelineBar({ request, busy }: { request: RequestView | 
     { icon: FileSearch, title: 'Normalizer', detail: prechecked ? 'Included in precheck' : 'Not run', done: prechecked },
     { icon: ScanSearch, title: 'DLP redactor', detail: prechecked ? 'Included in precheck' : 'Not run', done: prechecked },
     { icon: ShieldAlert, title: 'Injection engine', detail: prechecked ? 'Included in precheck' : 'Not run', done: prechecked },
-    { icon: BrainCircuit, title: 'Local Ollama', detail: measured(request?.latency.ollama_ms), done: request?.latency.ollama_ms != null },
+    { icon: BrainCircuit, title: 'Local classifier', detail: request?.receipt?.classifier_mode ?? measured(request?.latency.ollama_ms), done: request?.local_risk != null },
     { icon: CircleCheck, title: 'Policy engine', detail: measured(request?.latency.policy_ms), done: request?.latency.policy_ms != null },
     { icon: ClipboardCheck, title: 'Approval / Gemini', detail: request?.state === 'PENDING_APPROVAL' ? 'Awaiting review' : request?.cloud_attempted ? `Intent recorded · ${measured(request.latency.cloud_ms)}` : request?.reviewed_at_ms != null ? 'Reviewed' : 'Not run', done: request?.reviewed_at_ms != null },
   ];

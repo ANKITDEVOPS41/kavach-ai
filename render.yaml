@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: kavach-firewall
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: KAVACH_CLASSIFIER_MODE
+        value: deterministic
+      - key: KAVACH_SERVE_FRONTEND
+        value: "true"
+      - key: KAVACH_ALLOW_NON_LOOPBACK
+        value: "true"
+      - key: KAVACH_JWT_SECRET
+        generateValue: true
+      - key: KAVACH_CORS_ORIGINS
+        sync: false
+      - key: KAVACH_DEMO_MODE
+        value: "true"
+      - key: KAVACH_ENABLE_TAMPER_DEMO
+        value: "false"

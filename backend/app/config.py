@@ -9,7 +9,9 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, model_validator
+from typing import Literal
+
+from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -54,16 +56,21 @@ class Settings(BaseSettings):
     ollama_allowed_hosts: str = ""
     ollama_model: str = "qwen2.5:1.5b"
     gemini_model: str = "gemini-2.5-flash"
-    jwt_secret: SecretStr = SecretStr("")
+    jwt_secret: SecretStr = Field(SecretStr(""), validation_alias=AliasChoices("kavach_jwt_secret", "jwt_secret"))
+    kavach_classifier_mode: Literal["deterministic", "ollama", "hybrid"] = "deterministic"
+    kavach_allow_vercel_previews: bool = False
+    kavach_serve_frontend: bool = False
     kavach_db_path: Path = Path("runtime/kavach_v2.sqlite3")
     # The prose contract requires a key outside the repository, unlike the
     # sample .env. Store the default separately in the operator's home.
     kavach_key_path: Path = Path.home() / ".kavach-ai" / "keys" / "kavach_signing_key.pem"
     kavach_demo_mode: bool = False
     kavach_enable_tamper_demo: bool = False
-    ui_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
+    ui_origins: str = Field("http://127.0.0.1:5173,http://localhost:5173",
+                            validation_alias=AliasChoices("kavach_cors_origins", "ui_origins"))
     kavach_host: str = "127.0.0.1"
-    kavach_allow_container_bind: bool = False
+    kavach_allow_container_bind: bool = Field(False, validation_alias=AliasChoices(
+        "kavach_allow_non_loopback", "kavach_allow_container_bind"))
     kavach_port: int = Field(default=8000, ge=1, le=65535)
     ollama_timeout_s: float = Field(default=40, gt=0, le=120, allow_inf_nan=False)
     gemini_timeout_s: float = Field(default=30, gt=0, le=120, allow_inf_nan=False)
@@ -94,10 +101,10 @@ class Settings(BaseSettings):
             raise ValueError("Backend host must be loopback unless isolated-container bind is enabled")
         value = self.jwt_secret.get_secret_value()
         try:
-            if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", value) or len(self.jwt_secret_bytes) < 32:
-                raise ValueError("JWT secret must contain at least 32 base64url-decoded bytes")
+            if not re.fullmatch(r"[A-Za-z0-9_+/-]+={0,2}", value) or len(self.jwt_secret_bytes) < 32:
+                raise ValueError("JWT secret must contain at least 32 base64-decoded bytes")
         except (binascii.Error, ValueError) as exc:
-            raise ValueError("JWT secret must contain at least 32 base64url-decoded bytes") from exc
+            raise ValueError("JWT secret must contain at least 32 base64-decoded bytes") from exc
         if not _MODEL_NAME.fullmatch(self.gemini_model):
             raise ValueError("Invalid Gemini model name")
         if not self.ollama_model or len(self.ollama_model) > 128:

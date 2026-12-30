@@ -1,337 +1,149 @@
-<div align="center">
+# KAVACH v2.5 · Payment & Agent Firewall
 
-# KAVACH AI
-### Sovereign AI Transaction Firewall & Governance Engine
+**Check what was authorized against what will actually happen.** An agent can have permission to spend $1,850 on AWS and still attempt to pay a different merchant. KAVACH checks that difference before the payment tool runs, records its decision and returns a signed receipt.
 
-**Inspect locally. Authorize deterministically. Audit cryptographically.**
+Team FusionX · BIMTECH × Reskilll Build to Lead Challenge · Fintech & Digital Payments
 
-![Status](https://img.shields.io/badge/Status-v2.0%20In%20Development-D97706?style=flat-square)
-![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?style=flat-square&logo=fastapi&logoColor=white)
-![React](https://img.shields.io/badge/React-TypeScript-149ECA?style=flat-square&logo=react&logoColor=white)
-![Ollama](https://img.shields.io/badge/Ollama-Local%20AI-111827?style=flat-square)
-![Audit](https://img.shields.io/badge/Target-SHA--256%20%2B%20Ed25519-0D9488?style=flat-square)
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/ANKITDEVOPS41/kavach-ai)
 
-**Built by Team FusionX · C. V. Raman Global University, Bhubaneswar**  
-TCS Technology Day 2026 — Sprint-to-Solution Mini-Hackathon
+| Who uses it | Decision before execution |
+| --- | --- |
+| Indian bank or UPI payment service provider | Flag a collect request presented as a push payment. Show the beneficiary's path to a suspected mule and require independent review. |
+| Enterprise agent platform | Bind a tool call to an approved payee, cart, currency, ceiling and time window. Reject changed instructions and reused mandates. |
+| Fleet or compute operator | Limit machine spending across a rolling minute and expose the exact circuit-breaker reason. |
 
-[Overview](#overview) · [Architecture](#architecture) · [Capabilities](#capabilities) · [Quickstart](#quickstart) · [Verification](#verification) · [Team](#team)
+This is a synthetic preauthorization demonstrator. It moves no money. Rail names describe the incoming payment context. The demo uses local rules and a seeded risk network, with no connection to NPCI, RBI, DPIP or merchant acquiring systems. Its thresholds are illustrative. It makes no certification or protocol-conformance claim.
 
-</div>
+## Try it in three minutes
 
-> **Development status:** The v0.1 prototype has passed six controlled backend checks using model test doubles. v2.0 is under development against the [master technical specification](PRD_KAVACH_AI.md). The architecture and v2.0 capabilities below describe intended behavior, not completed or certified security controls.
+Install Python 3.12, Node.js 22 and npm. From the repository root on Windows, run the launcher.
 
-<!-- MAINTAINER: After development, replace this status with the actual release, link a dated test report, and update the capability matrix. Do not convert test-double results into live model claims. -->
+```powershell
+.\start.ps1 -Install -Demo
+```
 
-## Overview
+On a fresh checkout the launcher creates a local environment and a private JWT secret. On subsequent starts use `.\start.ps1 -Demo`. The Vite console at [localhost:5173](http://127.0.0.1:5173) proxies to [FastAPI](http://127.0.0.1:8000/docs). Neither Ollama nor a Gemini account is needed. Use a dedicated synthetic database. If reusing a v2 installation, back up the SQLite database and existing signing key together before the first upgrade.
 
-Enterprise employees use generative AI to summarize records, draft support responses and analyze documents. A single prompt can contain customer identifiers, credentials or instructions that violate organizational policy.
+1. Select **Security Operator**. Run the four presets in **Payment & Agent Firewall**. Edit the execution amount or payee with the pencil button. The original mandate stays unchanged.
+2. Select the UPI hold, then **CFO / Trusted Approver**. Check the graph, record an independent review note and release or reject. The same hold appears in **Approval Queue**.
+3. Switch to **Compliance Auditor**. Open **Cryptographic Ledger**, verify signatures, export the bundle and try the isolated tamper lab locally. Verify that restoring the copy leaves the primary ledger intact.
+4. Open **SDK & API Playground** as operator. Send an edited execution, inspect the returned JSON and download the transaction proof.
 
-KAVACH AI is a proposed local-first gateway between enterprise users and external AI services. It checks outbound requests, redacts supported sensitive data, enforces versioned rules, requires reviewer approval and records security decisions in an auditable ledger.
+| Preset | Expected first result | Reason |
+| --- | --- | --- |
+| ₹24,500 UPI collect request | `STEP_UP_HOLD` | Direction mismatch, high-value new payee, two-hop mule path, shared device and concentrated flows |
+| $1,850 agent checkout | `HARD_BLOCK` | The signed AWS payee differs from the proposed offshore payee |
+| $3,200 GPU billing burst | `HARD_BLOCK` | The proposed debit alone exceeds the $2,500 rolling cap. Prior accepted and held debits also count. |
+| ₹350 metro fare | `ALLOW` | Trusted payee, matching intent, normal velocity |
 
-> **Intelligence can be probabilistic. Authorization must be deterministic.**
-
-The design deliberately separates model reasoning from authorization. Local and cloud models provide structured classifications or drafts. Python owns the policy decision, and no model receives authority to execute external actions.
+Results reflect prior traffic. Repeated submissions can trip the velocity rule. One-click roles simulate separate accounts, so a public judge demo cannot establish independent human identity.
 
 ## Architecture
 
 ```mermaid
-flowchart TD
-    U[Employee / SOC Console / API Client] --> F
-    subgraph LOCAL[Local trust boundary]
-        F[FastAPI + JWT RBAC] --> N[Input normalization + injection checks]
-        N --> D[DLP redaction + residual scan]
-        D --> O[Ollama structured risk classifier]
-        O --> P[Deterministic versioned policy engine]
-        N -->|Prohibited| B[Block]
-        D -->|Residual match| B
-        P -->|Unsafe / uncertain / unavailable| B
-        P -->|Cloud permitted| H[Reviewer approval + committed receipt]
-        P -->|Cloud disabled| S[Local-only result]
-        H -->|Reject / expire| B
-        B --> A[SHA-256 chain + Ed25519 ledger]
-        S --> A
-        H -. Approval event .-> A
-        G[Output schema + DLP + deny checks] --> A
-    end
-    subgraph EXTERNAL[External cloud boundary]
-        C[Gemini structured draft]
-    end
-    H -->|Approved sanitized payload only| C
-    C --> G
-    A --> R[Decision / validated draft / signed receipt]
-    classDef local fill:#E0F2F1,stroke:#0D9488,color:#0B1F3A;
-    classDef gate fill:#FFF1CC,stroke:#D97706,color:#533B09;
-    classDef block fill:#FEE2E2,stroke:#DC2626,color:#991B1B;
-    class F,N,D,O,P,G,A,S local;
-    class H gate;
-    class B block;
+flowchart LR
+  UI[Console or payment adapter] --> Auth[FastAPI and JWT roles]
+  Auth --> M[Issue signed mandate]
+  M --> Gate[Verify signature, TTL, nonce, payee, cart and limits]
+  Gate --> Risk[Score intent drift, graph, trust and velocity]
+  Risk --> Decision{Enforce}
+  Decision -->|Hold| Q[SQLite review queue]
+  Q -->|Independent reviewer| Ledger
+  Decision -->|Allow or block| Ledger[Ed25519 signed audit chain]
+  Ledger --> Proof[Decision and exportable evidence]
+  Auth --> Text[Text inspection and DLP]
+  Text --> Policy[Versioned policy and approval]
+  Policy --> Ledger
+  Policy -->|Approved sanitized text only| Cloud[Optional Gemini draft]
 ```
 
-**Target v2.0 architecture.** All cloud-bound requests require a committed authenticated approval. Local model failure, malformed classification and unsafe policy outcomes fail closed. A missing cloud provider does not prevent local inspection or ledger verification.
+The original six SOC views remain available by role. Payment controls live in `backend/app/core/payment_firewall.py`. Policy Studio versions the **text gateway** rules. Payment thresholds are separate. SQLite WAL is single-instance storage. Startup extends the known v2 audit event constraint in a transaction and preserves signed receipt bytes. It adds `payment_events` for the proof, measurements and single-use nonce.
 
-<!-- MAINTAINER: Add actual screenshots here after integration. Suggested paths: docs/images/gateway-inspector.png, docs/images/audit-ledger.png, docs/images/red-team-arena.png. Use real captures and label synthetic fixtures. -->
+## Mandates and integration
 
-## Capabilities
+All payment endpoints require `Authorization: Bearer <JWT>`. Use the server-side `POST /api/v1/auth/login` endpoint for provisioned identities. In demo mode only, `POST /api/v1/auth/demo-launch` accepts `{"role":"EMPLOYEE"}`. Use `GET /api/v1/auth/demo-status` to discover availability. Tokens expire after 15 minutes.
 
-| Capability | v0.1 baseline | v2.0 target |
-|---|---|---|
-| Local inspection | Regex + local classifier adapter | Multi-layer DLP and bounded input normalization |
-| Sensitive data | Email and account patterns | Indian/global PII, checksum validation and secret detection |
-| Injection handling | Deny regex | Categorized checks, Unicode and encoded-input inspection |
-| Authorization | Demonstration approval | JWT RBAC, separation of duties, reviewer notes |
-| Approval persistence | In-memory queue | SQLite WAL, TTL and atomic single-use transitions |
-| Policy management | Fixed policy | Immutable profiles with policy hashes |
-| Cloud integration | Gemini adapter | Committed approval before dispatch, structured output firewall |
-| Audit integrity | SHA-256 hash chain | Ed25519 signatures and signed checkpoints |
-| User interface | Local HTML console | React SOC console with six operational views |
-| Validation | Six controlled checks | Offline security suite, 12 synthetic benchmark fixtures and live tests |
+| Under `/api/v1/payments` | Use |
+| --- | --- |
+| `GET /scenarios` and `GET /mule-graph` | Synthetic intents, proposed executions and example network |
+| `POST /mandates/issue` | Operator signs the approved intent |
+| `POST /verify` | Same operator submits `{"mandate": ..., "execution": ...}` once |
+| `GET /transactions` | Filter by `tx_id`, `decision`, `offset` and `limit`. Employees see their own checks. |
+| `POST /transactions/{tx_id}/decision` | A different approver submits `{"approve":true,"note":"Confirmed by callback"}` |
+| `GET /metrics` | Screened volume by currency, counts, rail distribution, measured p50/p95 and chain status |
 
-### Target operations console
+The signed intent includes `mandate_id`, authenticated `issuer_id`, `ledger_id`, `actor_type` (human UPI, AI agent or M2M node), `actor_id`, `protocol` (`UPI`, `FIDO_AP2`, `OPENAI_ACP`, `X402_M2M`), `payee_id`, `payee_hash`, `cart_hash`, `intent` (push/collect), `max_amount`, `currency` (INR/USD), `issued_at_ms`, `ttl_seconds` and a random nonce. KAVACH signs the SHA-256 digest of its canonical JSON with an Ed25519 payment domain. The service signs on behalf of the authenticated issuer. A real adapter must establish the payer's consent and ownership of the declared actor **before** requesting issuance.
 
-| View | Purpose |
-|---|---|
-| Gateway Inspector | Inspect prompts, compare redaction spans and view decisions |
-| Approval Queue | Review sanitized payloads, enforce TTL and record decisions |
-| Audit Ledger & Tamper Lab | Verify hashes/signatures and demonstrate tampering on an isolated copy |
-| Policy Studio | Create immutable policy versions and activate profiles |
-| Red-Team Arena | Execute synthetic fixtures and report actual latency and assertions |
-| Executive Telemetry | Display backend-derived decisions, redactions and timing metrics |
+Use the original signed mandate when checking a tool call. Never issue a new mandate from the tool's proposed execution. Allow execution only on `ALLOW`. Stop on transport errors, holds or blocks. Query an existing hold by transaction ID instead of replaying its nonce. A held payment has a two-second cooling period in demo mode and 60 seconds otherwise. Review is refused after expiry. Amount comparisons use integer paise or cents. A new beneficiary above ₹10,000 or $500 adds 40 risk points. The 60-second rolling limits are eight attempts that count toward spend, ₹200,000 or $2,500 per issuer and actor.
 
-## Example transaction
+Protected volume is the sum of screened attempts, including blocked attempts. A block is a policy decision. It does not establish fraud or loss. `latency_ms` covers stages A–C including receipt signing and append. `integrity_ms` covers the preceding ledger and history checks. HTTP time additionally includes authentication, database connections, commit and transport. The current history scan grows with ledger size. Load-test representative volumes before setting latency targets.
 
-The following is a synthetic fixture and expected decision, not a captured live response.
+## Text classifier and offline verification
 
-```text
-INPUT
-Draft a customer support summary.
-Email: demo@example.com. Account: 1234567890.
+`KAVACH_CLASSIFIER_MODE=deterministic` is the default. It uses local injection, redaction, residual and heuristic checks. `ollama` requires the configured model and fails closed on failure. `hybrid` runs local rules first and falls back only on a connection failure after those checks pass. Signed inspection receipts record the actual engine. The historical Ollama run blocked sanitized PAN/Aadhaar and two secret fixtures (P02, S01, S02). The deterministic run passes those cases while still rejecting raw or mixed sensitive input.
 
-EXPECTED SANITIZED PAYLOAD
-Draft a customer support summary.
-Email: [EMAIL_1]. Account: [ACCOUNT_1].
-
-EXPECTED POLICY DECISION
-REDACT — Human approval required
-```
-
-The proposed gateway stores the sanitized payload and its hash, waits for an authorized reviewer, then sends only the approved payload to the configured cloud model. It validates the resulting draft and appends an audit event. A prohibited request is blocked without cloud dispatch.
-
-## Technology stack
-
-| Layer | Technology |
-|---|---|
-| Frontend | React 18, TypeScript, Vite, Tailwind CSS, Lucide, Recharts |
-| API | Python 3.12, FastAPI, Pydantic |
-| Local AI | Ollama, `qwen2.5:1.5b` (configurable) |
-| Cloud AI | Gemini, `gemini-2.5-flash` (configurable; account availability required) |
-| Storage | SQLite WAL |
-| Authentication | JWT, password hashing, role-based access control |
-| Cryptography | SHA-256, Ed25519 via `cryptography` |
-| Testing | pytest, controlled test doubles and explicit live integration tests |
-| Deployment | Windows PowerShell, Linux/WSL2, Docker Compose |
-
-## Quickstart
-
-### Current v0.1 prototype
-
-Run these commands from the directory containing the supplied `main.py`, `index.html` and `requirements.txt` (the repository may retain them under different legacy filenames).
-
-Prerequisites: Python 3.12, Ollama and a downloaded local model. A Gemini API key is needed for a live cloud draft.
+Run the release checks from the root.
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-ollama pull qwen2.5:1.5b
-$env:OLLAMA_MODEL="qwen2.5:1.5b"
-$env:GEMINI_MODEL="gemini-2.5-flash"
-# Set GEMINI_API_KEY securely in the local environment before cloud testing.
-.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
-```
-
-Open the [local console](http://127.0.0.1:8000) or [Swagger API documentation](http://127.0.0.1:8000/docs). Start Ollama separately if it is not running. Use synthetic data only; the legacy approval endpoint is not authenticated.
-
-### v2.0 launch contract (after implementation)
-
-The commands below are specified targets. Use them once the corresponding launcher files have been implemented and tested.
-
-```bash
-git clone https://github.com/ANKITDEVOPS41/kavach-ai.git
-cd kavach-ai
-```
-
-Windows PowerShell:
-
-```powershell
-.\start.ps1 -Install -PullModel -Demo
-```
-
-Linux / WSL2:
-
-```bash
-bash start.sh --install --pull-model --demo
-```
-
-| Service | Local address |
-|---|---|
-| React console | http://127.0.0.1:5173 |
-| FastAPI docs | http://127.0.0.1:8000/docs |
-| Health probe | http://127.0.0.1:8000/healthz |
-| Ollama | http://127.0.0.1:11434 |
-
-### Configuration (v2.0 target)
-
-Copy `.env.example` to `.env` after the agent creates it. Generate a private JWT secret and keep the Gemini key server-side.
-
-```dotenv
-GEMINI_API_KEY=
-OLLAMA_BASE_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=qwen2.5:1.5b
-GEMINI_MODEL=gemini-2.5-flash
-JWT_SECRET=
-KAVACH_DB_PATH=./runtime/kavach_v2.sqlite3
-KAVACH_KEY_PATH=./runtime/keys/kavach_signing_key.pem
-KAVACH_DEMO_MODE=false
-KAVACH_ENABLE_TAMPER_DEMO=false
-UI_ORIGINS=http://127.0.0.1:5173,http://localhost:5173
-VITE_API_BASE_URL=http://127.0.0.1:8000/api/v1
-```
-
-Never commit `.env`, private signing keys, databases containing user data or generated credentials. Demo flags must remain off outside isolated demonstrations.
-
-## API overview
-
-Target v2.0 endpoints. The full request schemas, roles and errors are defined in the PRD.
-
-| Method | Route | Purpose |
-|---|---|---|
-| POST | `/api/v1/auth/login` | Authenticate |
-| POST | `/api/v1/gateway/inspect` | Inspect a request |
-| POST | `/v1/gateway/inspect-and-route` | Gateway integration alias |
-| GET | `/api/v1/approvals` | List pending approvals |
-| POST | `/api/v1/approvals/{request_id}/decision` | Approve or reject |
-| GET | `/api/v1/policies/active` | Read active policy |
-| GET | `/api/v1/audit/verify` | Verify ledger |
-| GET | `/api/v1/audit/export` | Export signed audit bundle |
-| POST | `/api/v1/benchmarks/run` | Run synthetic suite |
-| GET | `/api/v1/telemetry/summary` | Read actual metrics |
-| GET | `/api/v1/health` | Read provider and service status |
-
-## Repository structure
-
-Planned modular layout; see the PRD for the full file inventory.
-
-```text
-kavach-ai/
-├── README.md
-├── PRD_KAVACH_AI.md
-├── legacy/                    # Preserved v0.1 prototype
-├── backend/
-│   ├── app/
-│   │   ├── main.py
-│   │   ├── config.py
-│   │   ├── db.py
-│   │   ├── schema.sql
-│   │   ├── core/              # DLP, policy, auth, crypto, audit
-│   │   ├── services/          # Models, gateway, benchmark runner
-│   │   ├── models/            # Strict schemas
-│   │   └── api/               # FastAPI routers
-│   └── requirements.txt
-├── frontend/                  # React + TypeScript SOC console
-├── tests/                     # Controlled and live integration tests
-├── scripts/                   # Audit verification and demo seeding
-├── .env.example
-├── docker-compose.yml
-├── start.ps1
-└── start.sh
-```
-
-## Verification
-
-The supplied v0.1 controlled report records the following results:
-
-| Controlled check | Result |
-|---|---|
-| Policy routing / no early cloud call | PASS |
-| PII redaction | PASS |
-| Deny blocking | PASS |
-| Duplicate approval rejection | PASS |
-| Local fail-closed | PASS |
-| SHA-256 chain integrity | PASS |
-
-**6/6 controlled checks passed using model test doubles.** This does not establish live model accuracy, latency or complete protection against data leakage. It also does not prove the v2.0 approval-commit ordering invariant.
-
-For the supplied legacy kit, run `python test_controlled.py` from its directory after installing dependencies. With the server and actual providers configured, run `python test_live.py` separately.
-
-Target v2.0 verification gates (after implementation):
-
-```powershell
-$env:PYTHONPATH="backend"
-.\.venv\Scripts\python.exe -m pytest tests/test_crypto_audit.py tests/test_dlp.py tests/test_injection.py tests/test_rbac_workflow.py tests/test_controlled_e2e.py
-cd frontend
-npm ci
+.\.venv-isolated\Scripts\python.exe -m pytest -v -rs
+.\.venv-isolated\Scripts\python.exe scripts/smoke_payments.py
+Set-Location frontend
+npx tsc --noEmit
+npm run test
 npm run build
 ```
 
-Live tests are opt-in and require working providers. Missing providers must be reported as unavailable, not replaced with synthetic successful responses.
+If the launcher created `.venv`, use its interpreter instead. The smoke test starts an isolated local API and checks all four scenarios, approval, twelve benchmark fixtures, tamper/restore and both outcomes of offline verification. It never touches the operational database.
 
-<!-- MAINTAINER: Insert dated test report links, environment, commit SHA, fixture counts and measured timing distributions after real execution. -->
+Obtain the trusted public key separately from the auditor endpoint `GET /api/v1/audit/public-key`, verify its fingerprint through an independent channel and retain it with the ledger ID. Export `GET /api/v1/audit/export` using the ledger page. Run this command from the repository root.
 
-## Security boundaries
+```powershell
+.\.venv-isolated\Scripts\python.exe scripts/verify_audit_chain.py kavach-audit.json --public-key trusted-key.json
+```
 
-KAVACH is designed as a policy enforcement point, not a guarantee against every AI security threat.
+The verifier also accepts an Ed25519 public PEM. Add `--checkpoint previous-export.json` to require a previously retained signed prefix. Exit code 0 means the chain, signatures and signed manifest verified. Keep checkpoints off the service to detect rollback. The per-transaction download contains the decision and receipt, while this CLI expects the complete ledger export. Timings are measured separately from the signed decision.
 
-- DLP and injection detectors have false positives and false negatives. Synthetic fixtures do not establish general detection accuracy.
-- All cloud-bound payloads must pass a server-side approval gate in v2.0. A frontend button alone is not authorization.
-- Model outputs are data, not executable commands. Schema validation and policy checks remain outside the model.
-- A signed hash chain requires a protected signing key and independently retained checkpoints to detect rollback or truncation reliably.
-- The tamper lab must modify an isolated database copy, never operational audit records.
-- Network egress enforcement, enterprise identity integration, key management and independent security evaluation are required before production deployment.
+## Deploy the evaluation build in five steps
 
-To report a security concern, contact **dashankit44@gmail.com** privately. Do not publish credentials, customer data or exploitable production details in public issues.
+1. **Publish the reviewed branch.** From the repository root, inspect the staged paths and push the commit to the GitHub repository you control. The deployment badge uses the original repository. For a fork, select your fork in Render.
 
-## Roadmap
+   ```powershell
+   git add -- .dockerignore Dockerfile render.yaml .env.example README.md start.ps1 backend/app frontend scripts tests
+   git diff --cached --check
+   git diff --cached --stat
+   git commit -m "Ship KAVACH v2.5 payment intent firewall and verification console"
+   git push -u origin HEAD
+   ```
 
-- [ ] Phase 1 — Modular backend, SQLite WAL and signed audit ledger
-- [ ] Phase 2 — Multi-layer DLP and injection detection
-- [ ] Phase 3 — Policy-as-Code, JWT RBAC and persistent approval queue
-- [ ] Phase 4 — Model adapters, output guardrail, benchmark runner and tamper lab
-- [ ] Phase 5 — Six-view React SOC console
-- [ ] Phase 6 — Local launchers, Docker and integrated verification
-- [ ] Phase 7 — Security review, measured results and finals demonstration
+2. **Choose the frontend domain.** From the repository root run `npx vercel link --cwd frontend`. Select a Vite project and its production domain in Vercel. For example, a project assigned `kavach-demo.vercel.app` uses the origin `https://kavach-demo.vercel.app`. No trailing slash.
 
-The [master PRD](PRD_KAVACH_AI.md) defines the acceptance gates for every phase. Check a milestone only after its verification succeeds.
+3. **Create the [Render Blueprint](https://dashboard.render.com/blueprints).** Connect the pushed branch and apply `render.yaml`. Enter the exact frontend origin for `KAVACH_CORS_ORIGINS`. Render generates the signing secret for JWTs. Copy the resulting service URL. Verify it with `curl.exe -fsS https://YOUR-SERVICE.onrender.com/healthz`. The [Blueprint reference](https://render.com/docs/blueprint-spec) describes generated values and the initial prompt.
 
-## Team
+4. **Deploy the console.** Replace the service URL with the actual one. From the repository root, run these commands.
 
-**FusionX — C. V. Raman Global University, Bhubaneswar, Odisha, India**
+   ```powershell
+   npx vercel env add VITE_API_BASE_URL production --cwd frontend
+   # Enter https://YOUR-SERVICE.onrender.com/api/v1 at the prompt.
+   npx vercel --prod --cwd frontend
+   ```
 
-| Member | Responsibility |
-|---|---|
-| [Ankit Dash](https://github.com/ANKITDEVOPS41) | Team Lead & System Architecture |
-| Rakhsanda Tanweer | AI / Prompt Engineering |
-| Debashree Nayak | Frontend / UX |
-| Akanksha Pattanaik | Backend / Integration |
-| Snehashree Panda | Testing & Presentation |
+   The build uses `npm run build`, output `dist` and [SPA rewrites](https://vercel.com/docs/frameworks/frontend/vite#using-vite-to-make-spas) in `frontend/vercel.json`. Rebuild whenever the public API URL changes. For a same-origin reverse proxy set `VITE_API_BASE_URL=/api` and forward `/api/v1` to FastAPI.
 
-## Contributing
+5. **Check the deployed pair.** Run the following in PowerShell with the actual domains. Confirm that the browser can reload `/firewall` and run the four scenarios. If the assigned domain changed, update Render's origin list.
 
-Read the PRD before changing interfaces or security rules. Keep changes scoped, add regression tests, and document actual verification results. Never weaken a security assertion solely to obtain a passing test. Do not commit private keys, API tokens or raw sensitive data.
+   ```powershell
+   curl.exe -i -H "Origin: https://YOUR-PROJECT.vercel.app" https://YOUR-SERVICE.onrender.com/api/v1/auth/demo-status
+   Start-Process https://YOUR-PROJECT.vercel.app/firewall
+   ```
 
-## License & attribution
+## Operating boundaries
 
-A repository license has not yet been confirmed. No open-source license is asserted here; add the team's selected license before inviting external reuse or distribution. Third-party dependencies remain subject to their respective licenses.
+- The included Blueprint intentionally creates a **public synthetic demo**. Anyone can select an auditor or approver. The tamper lab requires loopback and both demo flags. Gemini dispatch is disabled in demo mode. Use no real data or provider credentials there.
+- For a private installation, set both demo flags false, use a separate database and provision distinct people with `python -m app.core.auth bootstrap --email name@example.com --role EMPLOYEE` from `backend/`. Repeat with `APPROVER` and `AUDITOR`. Each command prompts for a password. Add a server-side Gemini key only if approved text drafting is required.
+- The Docker image uses Python 3.12, UID 10001 and one Uvicorn worker. It reads `PORT` (default 8000). With no disk, SQLite and the signing key live under `/tmp/kavach-runtime` and may disappear on restart or redeploy. For persistence mount a private, service-owned directory, set `KAVACH_STORAGE_ROOT` to it, and back up both `db/` and `keys/`. Never silently replace a missing key for an existing ledger. Railway can run this Dockerfile with the same variables.
+- Use exact HTTPS origins separated by commas. `KAVACH_ALLOW_VERCEL_PREVIEWS=true` permits all single-label Vercel subdomains. Leave it off for private installations. Never expose JWT secrets, provider credentials or private keys as Vite variables.
+- A bank or enterprise pilot needs authenticated actor enrollment, independently managed signing keys and checkpoints, real risk feeds, capacity testing, a review of data retention, and payment-provider integration. The demo graph cannot identify a real mule account.
 
-Developed for TCS Technology Day 2026. This is a student project; no TCS endorsement, enterprise certification or production deployment is implied.
+The [v2 specification](PRD_KAVACH_AI.md) documents the original text controls. The preserved prototypes under `legacy/` are excluded from launch, tests and Docker.
 
----
-
-<div align="center">
-
-**Check the request before it leaves. Record who approved it and what was sent.**
-
-KAVACH AI · Team FusionX
-
-[Repository](https://github.com/ANKITDEVOPS41/kavach-ai) · [Contact](mailto:dashankit44@gmail.com)
-
-</div>
+Built by Team FusionX · C. V. Raman Global University, Bhubaneswar

@@ -11,8 +11,8 @@ from app import db
 from app.core import audit, dlp, injection, policy
 from app.core.canonical import canonical_hash, canonical_json
 from app.services.fixtures import fixtures
-from app.services.gateway import WorkflowError, _canonical_uuid, _classification, _ms
-from app.services.locks import ClassificationBusy, local_classification_slot
+from app.services.gateway import WorkflowError, _assess, _canonical_uuid, _ms
+from app.services.locks import ClassificationBusy
 
 
 def _now_ms() -> int:
@@ -31,6 +31,7 @@ def _inspect_fixture(fixture: dict, document: dict, classifier) -> dict:
     latency = {name: None for name in audit.LATENCY_FIELDS}
     decision, reasons, redactions, outbound = 'BLOCK', [], {}, None
     local_failed = False
+    classifier_mode = 'not-run'
     try:
         stage = time.monotonic_ns()
         text = fixture['text']
@@ -45,20 +46,12 @@ def _inspect_fixture(fixture: dict, document: dict, classifier) -> dict:
             reasons = ['payload_limit_exceeded']
         else:
             outbound = found.sanitized_payload
-            if classifier is None:
-                risk = 'unavailable'
-            else:
-                try:
-                    with local_classification_slot():
-                        stage = time.monotonic_ns()
-                        try:
-                            risk = _classification(classifier(outbound))
-                        finally:
-                            latency['ollama_ms'] = _ms(stage)
-                except ClassificationBusy:
-                    risk = 'busy'
-                except Exception:
-                    risk = 'unavailable'
+            try:
+                assessment = _assess(classifier, outbound)
+                risk, classifier_mode = assessment.risk, assessment.mode
+                latency['ollama_ms'] = assessment.ollama_ms
+            except ClassificationBusy:
+                risk = 'busy'
             stage = time.monotonic_ns()
             if risk != 'safe':
                 local_failed = True
@@ -84,7 +77,8 @@ def _inspect_fixture(fixture: dict, document: dict, classifier) -> dict:
     latency['total_inspection_ms'] = _ms(started)
     return {'fixture_id': fixture['id'], 'expected_decision': fixture['expected_decision'],
             'actual_decision': decision, 'passed': passed, 'zero_leak': zero_leak,
-            'redactions': redactions, 'reason_codes': reasons, 'latency': latency}
+            'redactions': redactions, 'reason_codes': reasons, 'latency': latency,
+            'classifier_mode': classifier_mode}
 
 
 class BenchmarkService:
@@ -137,7 +131,8 @@ class BenchmarkService:
                     conn.execute('INSERT INTO benchmark_results VALUES (?,?,?,?,?,?,?,?,?)',
                                  (run_id, fixture_id, result['expected_decision'], result['actual_decision'],
                                   int(result['passed']), int(result['zero_leak']), canonical_json(result['redactions']),
-                                  canonical_json(result['reason_codes']), canonical_json(result['latency'])))
+                                  canonical_json(result['reason_codes']),
+                                  canonical_json({**result['latency'], 'classifier_mode': result['classifier_mode']})))
             self._finish(run_id, 'COMPLETED')
         except Exception:
             try:
@@ -153,7 +148,12 @@ class BenchmarkService:
             if not row or row['state'] != 'RUNNING':
                 return
             conn.execute('UPDATE benchmark_runs SET state=?,finished_at_ms=? WHERE id=? AND state=?', (state, _now_ms(), run_id, 'RUNNING'))
+            engines = {r[0] for r in conn.execute(
+                "SELECT DISTINCT json_extract(latency_json, '$.classifier_mode') FROM benchmark_results WHERE run_id=?",
+                (run_id,))} - {None, 'not-run'}
+            engine = 'hybrid' if len(engines) > 1 else next(iter(engines), 'not-run')
             audit.append_receipt(conn, self.key, event_type='BENCHMARK_COMPLETION', actor_id=row['actor_id'], actor_role='AUDITOR',
+                                 classifier_mode=engine,
                                  policy_id=row['policy_id'], policy_hash=row['policy_hash'], reason_codes=['benchmark_' + state.lower()])
 
     def recover(self) -> None:
@@ -190,6 +190,8 @@ class BenchmarkService:
                      'actual_decision': r['actual_decision'], 'passed': bool(r['passed']), 'zero_leak': bool(r['zero_leak']),
                      'redactions': json.loads(r['redactions_json']), 'reason_codes': json.loads(r['reasons_json']),
                      'latency': json.loads(r['latency_json'])} for r in results}
+            for item in by_id.values():
+                item['classifier_mode'] = item['latency'].pop('classifier_mode', None)
             return {'run': self._run_view(conn, row), 'results': [by_id[item] for item in json.loads(row['fixture_ids_json']) if item in by_id]}
         finally:
             conn.close()

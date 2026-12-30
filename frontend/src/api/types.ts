@@ -10,6 +10,7 @@ export interface Span { original_span: [number, number]; token: string; category
 export interface Latency { preprocess_ms: number | null; ollama_ms: number | null; policy_ms: number | null; total_inspection_ms: number | null; cloud_ms: number | null; output_guard_ms: number | null }
 export interface Proposal { summary: string; action: 'draft_only' | 'review_only'; preserved_tokens: string[] }
 export interface Receipt {
+  classifier_mode?: string;
   seq: number; request_id: string | null; event_type: string; actor_id: string | null; actor_role: Role | 'SYSTEM';
   policy_id: string | null; policy_hash: string | null; decision: Decision | null; reason_codes: string[];
   redactions: Redactions; payload_hash: string | null; output_hash: string | null; cloud_called: boolean;
@@ -33,8 +34,8 @@ export interface AuditBundle { public_key: PublicKey; manifest: { schema_version
 export interface PolicyDocument { profile_name: string; version: number; enabled_categories: Category[]; custom_deny_keywords: string[]; max_payload_length: number; require_human_approval: 'ALWAYS' | 'REDACT_ONLY'; allow_cloud_egress: boolean; max_entropy_threshold: number; separation_of_duties: boolean; strict_numeric: boolean }
 export interface PolicyView { id: string; document: PolicyDocument; policy_hash: string; active: boolean; created_at_ms: number }
 export interface BenchmarkRun { run_id: string; policy_id: string; policy_hash: string; mode: 'LIVE_LOCAL'; state: 'RUNNING' | 'COMPLETED' | 'INTERRUPTED' | 'ERROR'; fixture_ids: string[]; total: number; completed: number; passed: number; zero_leak_count: number; started_at_ms: number; finished_at_ms: number | null }
-export interface BenchmarkResult { fixture_id: string; expected_decision: Decision; actual_decision: Decision | null; passed: boolean; zero_leak: boolean; redactions: Redactions; reason_codes: string[]; latency: Latency }
+export interface BenchmarkResult { classifier_mode?: string; fixture_id: string; expected_decision: Decision; actual_decision: Decision | null; passed: boolean; zero_leak: boolean; redactions: Redactions; reason_codes: string[]; latency: Latency }
 export interface BenchmarkRunDetail { run: BenchmarkRun; results: BenchmarkResult[] }
 export interface Telemetry { total_inspected: number; blocked_attacks: number; pii_entities_redacted: number; cloud_calls_prevented_preapproval: number; mean_local_inspection_ms: number | null; decision_distribution: Record<Decision, number>; latency_stage_mean_ms: Latency; redacted_categories: Redactions; generated_at_ms: number }
-export interface Health { fastapi: 'ONLINE' | 'DEGRADED'; ollama: {status: 'CONNECTED' | 'OFFLINE' | 'MODEL_MISSING'; model: string}; gemini: {configuration: 'CONFIGURED' | 'MISSING'; last_attempt: 'NOT_RUN' | 'SUCCESS' | 'ERROR'; last_attempt_at_ms: number | null; model: string}; audit: {status: 'VERIFIED' | 'TAMPERED' | 'UNAVAILABLE'; verified_entries: number}; active_policy_id: string | null; demo_mode: boolean; tamper_demo_enabled: boolean; server_time_ms: number }
+export interface Health { classifier_mode: string; fastapi: 'ONLINE' | 'DEGRADED'; ollama: {status: 'CONNECTED' | 'DISABLED' | 'OFFLINE' | 'MODEL_MISSING'; model: string}; gemini: {configuration: 'CONFIGURED' | 'MISSING'; last_attempt: 'NOT_RUN' | 'SUCCESS' | 'ERROR'; last_attempt_at_ms: number | null; model: string}; audit: {status: 'VERIFIED' | 'TAMPERED' | 'UNAVAILABLE'; verified_entries: number}; active_policy_id: string | null; demo_mode: boolean; tamper_demo_enabled: boolean; server_time_ms: number }
 export interface TamperResult { session_id: string; scope: 'ISOLATED_DEMO_COPY'; state: 'CORRUPTED' | 'RESTORED'; verification: AuditVerify; primary_verification: AuditVerify; expires_at_ms: number | null }
