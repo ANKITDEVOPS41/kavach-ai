@@ -1,21 +1,54 @@
-"""SQLite connection and explicit schema initialization for the v2 ledger."""
+"""Durable SQLite and PostgreSQL storage with a single transaction per mutation."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import sqlite3
-from typing import Iterator
+import time
+from typing import Iterator, TYPE_CHECKING
+from urllib.parse import unquote, urlsplit
 
-SCHEMA_VERSION = 2
+if TYPE_CHECKING:
+    from app.postgres import PostgresConnection
+
+SCHEMA_VERSION = 3
+# Keep the v2 base immutable. Fresh installs and upgrades run the same migration.
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 _REQUIRED_TABLES = {
     "users", "policies", "settings", "requests", "audit_ledger",
     "benchmark_runs", "benchmark_results",
 }
+_V3_TABLES = {
+    "tenants", "api_keys", "nonces", "idempotency_records", "policy_shadow_logs",
+    "webhooks", "webhook_outbox", "tamper_alerts",
+}
 
 
 class SchemaVersionError(RuntimeError):
-    """The database is not a known, safely usable v2 database."""
+    """The database is not a known, safely usable ledger."""
+
+
+@dataclass(frozen=True)
+class PostgresTarget:
+    url: str = field(repr=False)
+    parent: Path
+
+
+def target(path: str | Path, database_url: str | None) -> Path | PostgresTarget:
+    if not database_url:
+        return Path(path)
+    if database_url.startswith(("postgresql://", "postgres://")):
+        return PostgresTarget(database_url, Path(path).parent)
+    if database_url.startswith("sqlite:///"):
+        parsed = urlsplit(database_url)
+        name = unquote(parsed.path[1:])
+        if name and name != ":memory:" and not parsed.query and not parsed.fragment:
+            return Path(name).expanduser()
+    raise ValueError("DATABASE_URL must be a PostgreSQL URL or sqlite:///file path")
+
+
+Database = Path | str | PostgresTarget
 
 
 def _windows_private_storage(path: Path, *, directory_only: bool = False) -> None:
@@ -199,8 +232,11 @@ def _private_storage(db_path: Path) -> None:
                     raise SchemaVersionError("Database sidecar must only be writable by the service identity")
 
 
-def connect(path: str | Path) -> sqlite3.Connection:
+def connect(path: Database) -> "sqlite3.Connection | PostgresConnection":
     """Open one connection; transaction boundaries are controlled by its caller."""
+    if isinstance(path, PostgresTarget):
+        from app.postgres import PostgresConnection
+        return PostgresConnection(path.url)
     _private_storage(Path(path))
     conn = sqlite3.connect(str(path), timeout=5, isolation_level=None)
     conn.row_factory = sqlite3.Row
@@ -219,6 +255,8 @@ def extend_audit_events(conn: sqlite3.Connection) -> None:
     # layout inside the startup transaction, preserving signed bytes and IDs.
     if not conn.in_transaction:
         raise RuntimeError('audit extension requires a transaction')
+    if not isinstance(conn, sqlite3.Connection):
+        return  # PostgreSQL starts with the full event set.
     old = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='audit_ledger'").fetchone()[0]
     if "'PAYMENT_VERIFY'" in old:
         return
@@ -240,50 +278,74 @@ def extend_audit_events(conn: sqlite3.Connection) -> None:
             conn.execute(statement)
 
 
-def initialize(path: str | Path) -> None:
-    """Initialize a new v2 DB; refuse unknown or partially initialized schemas.
+def _sqlite_wal(conn: sqlite3.Connection) -> None:
+    # Read version and object count in one snapshot before switching journal mode.
+    version, count = conn.execute(
+        "SELECT user_version,(SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%') "
+        "FROM pragma_user_version"
+    ).fetchone()
+    if version == 0 and count == 0:
+        # SQLite may skip busy_timeout when multiple brand-new connections
+        # simultaneously upgrade their shared journal locks to exclusive.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
+                    raise SchemaVersionError("Could not enable WAL mode")
+                return
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+    elif version not in (2, SCHEMA_VERSION) or conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        raise SchemaVersionError("Refusing to modify an unknown or non-WAL database")
 
-    No legacy database is imported, changed, or removed. A version-zero DB is
-    only initialized when it contains no application objects. DDL and version
-    assignment share a transaction, preventing a partial schema on failure.
-    """
-    db_path = Path(path)
-    conn = connect(db_path)
-    try:
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        objects = conn.execute(
-            "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
-        ).fetchall()
-        if version == SCHEMA_VERSION:
-            tables = {row["name"] for row in objects if row["type"] == "table"}
-            if not _REQUIRED_TABLES.issubset(tables):
-                raise SchemaVersionError("Version 2 database is missing required tables")
-            if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
-                raise SchemaVersionError("Version 2 database is not in WAL mode")
-            return
-        if version != 0 or objects:
+
+def initialize(path: Database) -> None:
+    """Migrate exactly once, rolling back both schema and version on any failure."""
+    from app.enterprise import migrate
+
+    with closing(connect(path)) as conn:
+        sqlite = isinstance(conn, sqlite3.Connection)
+        if sqlite:
+            _sqlite_wal(conn)
+        # Re-read after taking the writer lock. Other instances can boot concurrently.
+        conn.execute("BEGIN IMMEDIATE")
+        if sqlite:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            tables = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        else:
+            tables = {row[0] for row in conn.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname=current_schema()")}
+            record = (conn.execute("SELECT version FROM kavach_schema WHERE singleton=1").fetchone()
+                      if "kavach_schema" in tables else None)
+            version = record[0] if record else 0
+        if version == 0 and not tables:
+            for statement in SCHEMA_PATH.read_text(encoding="utf-8").split(";"):
+                if statement.strip().startswith("CREATE "):
+                    conn.execute(statement)
+            if not sqlite:
+                conn.execute("CREATE UNIQUE INDEX idx_users_lower_email ON users (lower(email))")
+                conn.execute("CREATE TABLE kavach_schema(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                             "version INTEGER NOT NULL)")
+                conn.execute("INSERT INTO kavach_schema VALUES (1,0)")
+        elif version not in (2, SCHEMA_VERSION) or not _REQUIRED_TABLES.issubset(tables):
             raise SchemaVersionError("Refusing to modify an existing or unknown schema")
-        if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
-            raise SchemaVersionError("Could not enable WAL mode")
-        # The initial four PRAGMAs are applied outside the write transaction:
-        # journal_mode cannot be changed from within a transaction in SQLite.
-        schema = SCHEMA_PATH.read_text(encoding="utf-8")
-        ddl = schema.split("CREATE TABLE IF NOT EXISTS users", 1)
-        if len(ddl) != 2:
-            raise SchemaVersionError("Invalid schema file")
-        conn.executescript("BEGIN IMMEDIATE;\nCREATE TABLE IF NOT EXISTS users" + ddl[1] + "\nCOMMIT;")
-        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-            raise SchemaVersionError("Schema did not set expected version")
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    finally:
-        conn.close()
+        if version < SCHEMA_VERSION:
+            extend_audit_events(conn)
+            migrate(conn)
+            if sqlite:
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            else:
+                conn.execute("UPDATE kavach_schema SET version=? WHERE singleton=1", (SCHEMA_VERSION,))
+        elif not _V3_TABLES.issubset(tables):
+            raise SchemaVersionError("Version 3 database is missing required tables")
+        conn.commit()
 
 
 @contextmanager
-def transaction(path: str | Path) -> Iterator[sqlite3.Connection]:
+def transaction(path: Database) -> Iterator["sqlite3.Connection | PostgresConnection"]:
     """Serialize a write and atomically commit business state and audit rows."""
     conn = connect(path)
     try:

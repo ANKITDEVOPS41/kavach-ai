@@ -118,6 +118,8 @@ class ReceiptBody(Strict):
     timestamp_ns: NS
     previous_hash: Hash
     key_id: Hash
+    kid: str | None = Field(default=None, pattern=r'^[A-Za-z0-9._-]{1,128}$')
+    tenant_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9._-]{1,64}$')
     review_note_hash: Hash | None
     state: State | None
 

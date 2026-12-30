@@ -15,7 +15,9 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from app.core.canonical import canonical_hash, canonical_receipt
-from app.core.crypto import CHECKPOINT_DOMAIN, RECEIPT_DOMAIN, b64url, key_id, public_bytes, sign_hash, unb64url, verify_hash
+from app.core.crypto import (CHECKPOINT_DOMAIN, KID, RECEIPT_DOMAIN, VerificationKeys, b64url,
+                             jwks, key_id, parse_jwks, public_bytes, sign_hash, signing_kid,
+                             unb64url, verify_hash)
 
 GENESIS = '0' * 64
 LATENCY_FIELDS = ('preprocess_ms', 'ollama_ms', 'policy_ms', 'total_inspection_ms', 'cloud_ms', 'output_guard_ms')
@@ -34,8 +36,13 @@ class AuditCapacityReached(RuntimeError):
 
 
 def _validate_body(body: dict[str, Any]) -> None:
-    if not isinstance(body, dict) or set(body) - {'classifier_mode'} != BODY_FIELDS:
+    if not isinstance(body, dict) or set(body) - {'classifier_mode', 'kid', 'tenant_id'} != BODY_FIELDS:
         raise ValueError('receipt fields')
+    if 'kid' in body and (not isinstance(body['kid'], str) or not KID.fullmatch(body['kid'])):
+        raise ValueError('receipt kid')
+    if 'tenant_id' in body and (not isinstance(body['tenant_id'], str)
+                                or not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', body['tenant_id'])):
+        raise ValueError('receipt tenant')
     if 'classifier_mode' in body and body['classifier_mode'] not in {'deterministic-edge','ollama','hybrid','injected','not-run'}:
         raise ValueError('receipt classifier')
     if type(body['seq']) is not int or body['seq'] < 1 or body['event_type'] not in EVENTS:
@@ -74,9 +81,12 @@ def _validate_body(body: dict[str, Any]) -> None:
     canonical_receipt(body)
 
 
-def append_receipt(conn: sqlite3.Connection, private_key: Ed25519PrivateKey, *, event_type: str, actor_role: str = 'SYSTEM', request_id: str | None = None, actor_id: str | None = None, policy_id: str | None = None, policy_hash: str | None = None, decision: str | None = None, reason_codes: list[str] | None = None, redactions: dict[str, int] | None = None, payload_hash: str | None = None, output_hash: str | None = None, cloud_called: bool = False, provider_response_received: bool = False, latency_breakdown_ms: dict[str, int | None] | None = None, review_note_hash: str | None = None, state: str | None = None, timestamp_ns: int | None = None, classifier_mode: str | None = None) -> dict[str, Any]:
+def append_receipt(conn: sqlite3.Connection, private_key: Ed25519PrivateKey, *, event_type: str, actor_role: str = 'SYSTEM', request_id: str | None = None, actor_id: str | None = None, policy_id: str | None = None, policy_hash: str | None = None, decision: str | None = None, reason_codes: list[str] | None = None, redactions: dict[str, int] | None = None, payload_hash: str | None = None, output_hash: str | None = None, cloud_called: bool = False, provider_response_received: bool = False, latency_breakdown_ms: dict[str, int | None] | None = None, review_note_hash: str | None = None, state: str | None = None, timestamp_ns: int | None = None, classifier_mode: str | None = None, tenant_id: str | None = None) -> dict[str, Any]:
     if not conn.in_transaction:
         raise RuntimeError('audit append requires caller transaction')
+    active = conn.execute('SELECT key_id FROM settings WHERE singleton=1').fetchone()
+    if active and active[0] != key_id(private_key.public_key()):
+        raise RuntimeError('inactive signing key')
     last = conn.execute('SELECT seq,receipt_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1').fetchone()
     if last and last['seq'] >= MAX_ENTRIES:
         raise AuditCapacityReached('audit capacity reached')
@@ -86,6 +96,9 @@ def append_receipt(conn: sqlite3.Connection, private_key: Ed25519PrivateKey, *, 
             raise ValueError('unknown latency field')
         timings.update(latency_breakdown_ms)
     body = {'seq': last['seq'] + 1 if last else 1, 'request_id': request_id, 'event_type': event_type, 'actor_id': actor_id, 'actor_role': actor_role, 'policy_id': policy_id, 'policy_hash': policy_hash, 'decision': decision, 'reason_codes': sorted(set(reason_codes or [])), 'redactions': redactions or {}, 'payload_hash': payload_hash, 'output_hash': output_hash, 'cloud_called': cloud_called, 'provider_response_received': provider_response_received, 'latency_breakdown_ms': timings, 'timestamp_ns': str(time.time_ns() if timestamp_ns is None else timestamp_ns), 'previous_hash': last['receipt_hash'] if last else GENESIS, 'key_id': key_id(private_key.public_key()), 'review_note_hash': review_note_hash, 'state': state}
+    body['kid'] = signing_kid(private_key)
+    if tenant_id is not None:
+        body['tenant_id'] = tenant_id
     if classifier_mode is not None:
         body['classifier_mode'] = classifier_mode
     _validate_body(body)
@@ -129,18 +142,25 @@ def _verified_body(public_raw: bytes, encoded: str, recorded_hash: str, signatur
     if (not verify_hash(key, RECEIPT_DOMAIN, digest, signature)
             or (digest != recorded_hash and not verify_hash(key, RECEIPT_DOMAIN, recorded_hash, signature))):
         flags.append('INVALID_SIGNATURE')
-    return tuple(body[name] for name in _INDEXED_FIELDS), body['previous_hash'], tuple(flags)
+    return tuple(body[name] for name in _INDEXED_FIELDS), body['previous_hash'], tuple(flags), body.get('kid')
 
 
 def _verify_rows(rows: list[Any], public_key: Ed25519PublicKey, *, indexed: bool) -> dict[str, Any]:
     head = GENESIS
-    trusted_id = key_id(public_key)
     raw = public_bytes(public_key)
+    if isinstance(public_key, VerificationKeys):
+        trusted = {digest: (name, public_bytes(public_key.keys[name]))
+                   for digest, name in public_key.by_fingerprint.items()}
+    else:
+        trusted_id = key_id(public_key)
+        trusted = {trusted_id: (trusted_id, raw)}
     order = ('SEQUENCE_GAP', 'HASH_MISMATCH', 'PREV_LINK_BROKEN', 'INVALID_SIGNATURE', 'METADATA_MISMATCH')
     for index, row in enumerate(rows, 1):
         try:
-            metadata, previous, findings = _verified_body(
-                raw, row['canonical_body'], row['receipt_hash'], row['ed25519_signature'])
+            digest = row['key_id'] if indexed else _json_unique(row['canonical_body'])['key_id']
+            expected_kid, verify_raw = trusted.get(digest, (None, raw))
+            metadata, previous, findings, kid = _verified_body(
+                verify_raw, row['canonical_body'], row['receipt_hash'], row['ed25519_signature'])
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             return _result(False, index - 1, len(rows), head, index, ['MALFORMED_RECEIPT'])
         flags = set(findings)
@@ -148,7 +168,8 @@ def _verify_rows(rows: list[Any], public_key: Ed25519PublicKey, *, indexed: bool
             flags.add('SEQUENCE_GAP')
         if previous != head:
             flags.add('PREV_LINK_BROKEN')
-        if metadata[-1] != trusted_id or (indexed and tuple(row[name] for name in _INDEXED_FIELDS) != metadata):
+        if (expected_kid is None or (kid is not None and kid != expected_kid)
+                or (indexed and tuple(row[name] for name in _INDEXED_FIELDS) != metadata)):
             flags.add('METADATA_MISMATCH')
         if flags:
             return _result(False, index - 1, len(rows), head, index, [v for v in order if v in flags])
@@ -176,10 +197,18 @@ def verify_ledger(conn: sqlite3.Connection, public_key: Ed25519PublicKey, checkp
 def _matches_checkpoint(rows: list[Any], public_key: Ed25519PublicKey, ledger_id: str, checkpoint: dict[str, Any]) -> bool:
     try:
         manifest = checkpoint['manifest']
-        if set(manifest) != {'schema_version', 'key_id', 'ledger_id', 'entry_count', 'head_hash', 'exported_at_ns'}:
+        fields = {'schema_version', 'key_id', 'ledger_id', 'entry_count', 'head_hash', 'exported_at_ns'}
+        if manifest['schema_version'] == 2:
+            fields.update({'kid', 'jwks'})
+        if set(manifest) != fields or manifest['schema_version'] not in (1, 2):
             return False
+        if isinstance(public_key, VerificationKeys):
+            name = public_key.by_fingerprint[manifest['key_id']]
+            if manifest.get('kid', name) != name:
+                return False
+            public_key = public_key.keys[name]
         count = manifest['entry_count']
-        if type(count) is not int or count < 0 or count > len(rows) or manifest['schema_version'] != 1 or manifest['key_id'] != key_id(public_key) or manifest['ledger_id'] != ledger_id:
+        if type(count) is not int or count < 0 or count > len(rows) or manifest['key_id'] != key_id(public_key) or manifest['ledger_id'] != ledger_id:
             return False
         if manifest['head_hash'] != (rows[count - 1]['receipt_hash'] if count else GENESIS):
             return False
@@ -203,6 +232,11 @@ def export_bundle(conn: sqlite3.Connection, private_key: Ed25519PrivateKey, ledg
             raise ValueError('audit integrity failure')
         rows = conn.execute('SELECT canonical_body,receipt_hash,ed25519_signature FROM audit_ledger ORDER BY seq').fetchall()
         manifest = {'schema_version': 1, 'key_id': key_id(private_key.public_key()), 'ledger_id': ledger_id, 'entry_count': len(rows), 'head_hash': verified['head_hash'], 'exported_at_ns': str(time.time_ns())}
+        key_set = jwks(private_key)
+        kid = signing_kid(private_key)
+        if len(key_set['keys']) > 1 or kid != manifest['key_id']:
+            # Bind historical verification keys to the externally pinned active signer.
+            manifest.update(schema_version=2, kid=kid, jwks=key_set)
         return {'public_key': {'algorithm': 'Ed25519', 'key_id': manifest['key_id'], 'public_key_b64url': b64url(public_bytes(private_key.public_key())), 'ledger_id': ledger_id}, 'manifest': manifest, 'manifest_signature': sign_hash(private_key, CHECKPOINT_DOMAIN, canonical_hash(manifest)), 'entries': [dict(row) for row in rows]}
     finally:
         if started:
@@ -221,6 +255,13 @@ def verify_bundle(bundle: dict[str, Any], trusted_key_id: str, checkpoint: dict[
         rows = bundle['entries']
         if not isinstance(rows, list) or any(not isinstance(row, dict) or set(row) != {'canonical_body', 'receipt_hash', 'ed25519_signature'} for row in rows):
             raise ValueError('invalid entries')
+        manifest = bundle['manifest']
+        if manifest['schema_version'] == 2:
+            if not _matches_checkpoint(rows, key, pub['ledger_id'], bundle):
+                raise ValueError('untrusted key set')
+            key = VerificationKeys(manifest['kid'], parse_jwks(manifest['jwks']))
+            if key_id(key) != trusted_key_id:
+                raise ValueError('untrusted active signer')
         result = _verify_rows(rows, key, indexed=False)
         if not result['valid']:
             return result
@@ -229,5 +270,5 @@ def verify_bundle(bundle: dict[str, Any], trusted_key_id: str, checkpoint: dict[
         if checkpoint is not None and not _matches_checkpoint(rows, key, pub['ledger_id'], checkpoint):
             return _result(False, len(rows), len(rows), result['head_hash'], None, ['CHECKPOINT_MISMATCH'])
         return result
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, RecursionError):
         return _result(False, 0, 0, GENESIS, None, ['CHECKPOINT_MISMATCH'])

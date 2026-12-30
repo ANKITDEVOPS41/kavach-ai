@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import re
 import sqlite3
 import stat
 from pathlib import Path
+from types import MappingProxyType
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -33,6 +35,80 @@ def public_bytes(public_key: Ed25519PublicKey) -> bytes:
 
 def key_id(public_key: Ed25519PublicKey) -> str:
     return hashlib.sha256(public_bytes(public_key)).hexdigest()
+
+
+KID = re.compile(r'[A-Za-z0-9._-]{1,128}')
+
+
+class VerificationKeys:
+    """An active Ed25519 public key plus explicitly trusted historical keys."""
+    def __init__(self, kid: str, keys: dict[str, Ed25519PublicKey]):
+        if kid not in keys or any(not KID.fullmatch(name) for name in keys):
+            raise ValueError('invalid signing kid')
+        index = {key_id(key): name for name, key in keys.items()}
+        if len(index) != len(keys):
+            raise ValueError('duplicate public key')
+        self.kid = kid
+        self.keys = MappingProxyType(dict(keys))
+        self.by_fingerprint = MappingProxyType(index)
+
+    def public_bytes(self, encoding, format):
+        return self.keys[self.kid].public_bytes(encoding, format)
+
+    def verify(self, signature, data):
+        return self.keys[self.kid].verify(signature, data)
+
+
+class SigningKey:
+    """Keep signing independent of the source of private key material."""
+    def __init__(self, private: Ed25519PrivateKey, keys: VerificationKeys):
+        self._private = private
+        self._keys = keys
+
+    def public_key(self) -> VerificationKeys:
+        return self._keys
+
+    def sign(self, message: bytes) -> bytes:
+        return self._private.sign(message)
+
+
+def signing_kid(key) -> str:
+    public = key.public_key()
+    return public.kid if isinstance(public, VerificationKeys) else key_id(public)
+
+
+def verification_key(key, kid: str | None) -> Ed25519PublicKey:
+    public = key.public_key()
+    if isinstance(public, VerificationKeys):
+        try:
+            return public.keys[public.kid if kid is None else kid]
+        except KeyError:
+            raise ValueError('unknown verification kid') from None
+    if kid is not None and kid != key_id(public):
+        raise ValueError('unknown verification kid')
+    return public
+
+
+def jwks(key) -> dict:
+    public = key.public_key()
+    keys = public.keys if isinstance(public, VerificationKeys) else {key_id(public): public}
+    return {'keys': [{'kty': 'OKP', 'crv': 'Ed25519', 'use': 'sig', 'alg': 'EdDSA',
+                      'kid': name, 'x': b64url(public_bytes(value))} for name, value in keys.items()]}
+
+
+def parse_jwks(document: dict) -> dict[str, Ed25519PublicKey]:
+    if not isinstance(document, dict) or not isinstance(document.get('keys'), list):
+        raise ValueError('invalid verification JWKS')
+    keys = {}
+    for entry in document['keys']:
+        if (not isinstance(entry, dict) or entry.get('kty') != 'OKP' or entry.get('crv') != 'Ed25519'
+                or entry.get('use', 'sig') != 'sig' or entry.get('alg', 'EdDSA') != 'EdDSA'
+                or 'd' in entry or not isinstance(entry.get('kid'), str) or not KID.fullmatch(entry['kid'])):
+            raise ValueError('invalid Ed25519 verification JWK')
+        if entry['kid'] in keys:
+            raise ValueError('duplicate verification kid')
+        keys[entry['kid']] = Ed25519PublicKey.from_public_bytes(unb64url(entry.get('x')))
+    return keys
 
 
 def sign_hash(private_key: Ed25519PrivateKey, domain: bytes, digest: str) -> str:
@@ -84,16 +160,6 @@ def _exclusive_key_file(path: Path) -> int:
         return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
     finally:
         kernel.LocalFree(descriptor)
-
-
-def _recorded_key_ids(conn: sqlite3.Connection) -> set[str]:
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    found: set[str] = set()
-    if 'audit_ledger' in tables:
-        found.update(row[0] for row in conn.execute('SELECT DISTINCT key_id FROM audit_ledger'))
-    if 'settings' in tables:
-        found.update(row[0] for row in conn.execute('SELECT key_id FROM settings'))
-    return found
 
 
 def _check_windows_key_acl(path: Path) -> None:
@@ -205,17 +271,11 @@ def _prepare_unix_key_directory(path: Path) -> None:
         _validate_unix_directory(info, uid, leaf=directory == path)
 
 
-def load_or_create_key(path: str | Path, conn: sqlite3.Connection) -> Ed25519PrivateKey:
-    """Load the existing key or create it once for a previously unbound ledger.
-
-    Never replace a missing key for a bound database. Caller must keep the key
-    path outside the repository and database; configuration validates that.
-    """
+def _file_key(path: str | Path, bound: bool) -> Ed25519PrivateKey:
     path = Path(path).absolute()
     if path.is_symlink() or any(part.is_symlink() for part in path.parents):
         raise ValueError('unsafe signing key path')
-    recorded = _recorded_key_ids(conn)
-    if not path.exists() and recorded:
+    if not path.exists() and bound:
         raise RuntimeError('signing key missing for existing ledger')
     if os.name == 'nt':
         # The database storage helper creates and validates the directory only;
@@ -256,15 +316,48 @@ def load_or_create_key(path: str | Path, conn: sqlite3.Connection) -> Ed25519Pri
         private = serialization.load_pem_private_key(pem, password=None)
         if not isinstance(private, Ed25519PrivateKey):
             raise ValueError('signing key is not Ed25519')
-    identity = conn.execute('SELECT key_id FROM settings WHERE singleton=1').fetchone() if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
-    ).fetchone() else None
-    # A corrupted receipt's indexed key_id must remain inspectable. Once the
-    # ledger is initialized, the configured key must match the ledger identity;
-    # receipt mismatches are reported by the verifier and block all mutations.
-    if identity:
-        if identity[0] != key_id(private.public_key()):
-            raise RuntimeError('signing key does not match ledger')
-    elif recorded and recorded != {key_id(private.public_key())}:
-        raise RuntimeError('signing key does not match ledger')
     return private
+
+
+def _environment_key(value: str) -> Ed25519PrivateKey:
+    try:
+        data = value.strip().replace('\\n', '\n').encode('ascii')
+        if not data.startswith(b'-----BEGIN'):
+            data = base64.b64decode(data + b'=' * (-len(data) % 4), altchars=b'-_', validate=True)
+            if len(data) == 32:
+                return Ed25519PrivateKey.from_private_bytes(data)
+        private = serialization.load_pem_private_key(data, password=None)
+        if isinstance(private, Ed25519PrivateKey):
+            return private
+    except (ValueError, TypeError):
+        pass
+    raise ValueError('invalid signing key, expected Ed25519 PEM or base64')
+
+
+def load_or_create_key(path: str | Path, conn: sqlite3.Connection) -> SigningKey:
+    """Rotate only when the operator trusts the prior key and the ledger verifies.
+
+    KAVACH_SIGNING_PRIVATE_KEY_PEM takes precedence over the protected external
+    file. A supplied secret is never copied to disk or replaced after a parse error.
+    """
+    identity = conn.execute('SELECT key_id FROM settings WHERE singleton=1').fetchone()
+    # Leave a damaged receipt's index inspectable on a normal startup.
+    recorded = {identity[0]} if identity else {
+        row[0] for row in conn.execute('SELECT DISTINCT key_id FROM audit_ledger')}
+    value = os.getenv('KAVACH_SIGNING_PRIVATE_KEY_PEM')
+    private = _environment_key(value) if value is not None else _file_key(path, bool(recorded))
+    public = private.public_key()
+    fingerprint = key_id(public)
+    kid = os.getenv('KAVACH_SIGNING_KID', fingerprint)
+    keys = parse_jwks(json.loads(os.getenv('KAVACH_VERIFY_JWKS', '{"keys":[]}')))
+    if kid in keys and key_id(keys[kid]) != fingerprint:
+        raise ValueError('duplicate signing kid')
+    ring = VerificationKeys(kid, {kid: public, **keys})
+    if not recorded.issubset(ring.by_fingerprint):
+        raise RuntimeError('signing key does not match ledger')
+    if identity and identity[0] != fingerprint:
+        from app.core.audit import verify_ledger
+        if not conn.in_transaction or not verify_ledger(conn, ring)['valid']:
+            raise RuntimeError('rotation requires a verified ledger in a write transaction')
+        conn.execute('UPDATE settings SET key_id=? WHERE singleton=1', (fingerprint,))
+    return SigningKey(private, ring)

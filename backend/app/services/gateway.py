@@ -124,7 +124,7 @@ class Gateway:
                  now_ms: Callable[[], int] | None = None, ttl_seconds: int = 300):
         if len(jwt_secret) < 32 or not 1 <= ttl_seconds <= 300:
             raise ValueError('invalid gateway configuration')
-        self.path = Path(path)
+        self.path = Path(path) if isinstance(path, str) else path
         self.key = signing_key
         self.fingerprint_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b'input-fingerprint').derive(jwt_secret)
         self.classifier = classifier

@@ -24,7 +24,7 @@ def test_fresh_database_and_restart(tmp_path):
     with closing(connect(path)) as conn:
         values = [conn.execute("PRAGMA " + name).fetchone()[0] for name in
                   ("user_version", "journal_mode", "synchronous", "foreign_keys", "busy_timeout")]
-    assert values == [2, "wal", 2, 1, 5000]
+    assert values == [3, "wal", 2, 1, 5000]
 
 
 def test_transaction_rolls_back_on_error(tmp_path):
