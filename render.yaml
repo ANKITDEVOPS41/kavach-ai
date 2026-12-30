@@ -3,6 +3,8 @@ services:
     name: kavach-firewall
     runtime: docker
     plan: free
+    branch: main
+    autoDeploy: true
     dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz
     envVars:
@@ -19,4 +21,6 @@ services:
       - key: KAVACH_DEMO_MODE
         value: "true"
       - key: KAVACH_ENABLE_TAMPER_DEMO
-        value: "false"
+        value: "true"
+      - key: KAVACH_ALLOW_VERCEL_PREVIEWS
+        value: "true"
