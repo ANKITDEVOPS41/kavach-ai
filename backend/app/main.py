@@ -23,7 +23,7 @@ from starlette.exceptions import HTTPException
 
 from app import db, enterprise, observability, webhooks
 from app.config import REPO_ROOT, Settings
-from app.core import audit, auth, crypto, policy
+from app.core import audit, auth, crypto, merkle, policy
 from app.core.crypto import b64url, key_id, load_or_create_key, public_bytes
 from app.models.schemas import (AuthResponse, BenchmarkInput, Inspect, Login, PolicyImport,
                                 RequestView, RestoreInput, Review, RoleSwitch, TamperInput, UserView)
@@ -308,8 +308,14 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
     audit_reader = scoped('audit:read', jwt_role='AUDITOR')
     register_payments(app, scoped)
 
+    def revision(response: Response):
+        commit = os.getenv('RENDER_GIT_COMMIT', '')
+        if re.fullmatch('[0-9a-f]{40}', commit):
+            response.headers['X-Kavach-Revision'] = commit
+
     @app.get('/.well-known/jwks.json')
-    def jwks():
+    def jwks(response: Response):
+        revision(response)
         return crypto.jwks(app.state.key)
 
     @app.get('/metrics', response_class=Response)
@@ -324,9 +330,10 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
         return {'status': 'ok'}
 
     @app.get('/healthz')
-    def healthz(request: Request):
+    def healthz(request: Request, response: Response):
         if not settings.kavach_allow_container_bind and not _loopback(request):
             raise APIError('FORBIDDEN', 403, 'Access denied')
+        revision(response)
         return database_probe()
 
     @app.get('/api/v1/auth/demo-status')
@@ -516,6 +523,26 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
         more, rows = len(rows) > limit, rows[:limit]
         return {'items':[{**json.loads(row['canonical_body']), 'receipt_hash':row['receipt_hash'], 'ed25519_signature':row['ed25519_signature']} for row in rows],
                 'total':total, 'next_cursor':rows[-1]['seq'] if more and rows else None}
+
+    def audit_snapshot(user, seq=None):
+        with closing(db.connect(database)) as conn:
+            conn.execute('BEGIN')
+            enterprise.refresh(conn, user)
+            try:
+                result = merkle.snapshot(conn, app.state.key, *audit_scope(user), seq)
+            except ValueError as exc:
+                raise APIError('AUDIT_INTEGRITY_FAILURE', 409, 'Audit integrity verification failed') from exc
+        if result is None:
+            raise APIError('RECEIPT_NOT_FOUND', 404, 'Receipt not found')
+        return result
+
+    @app.get('/api/v1/audit/checkpoints')
+    def audit_checkpoints(user=Depends(audit_reader)):
+        return audit_snapshot(user)
+
+    @app.get('/api/v1/audit/{seq}/proof')
+    def audit_proof(seq: int, user=Depends(audit_reader)):
+        return audit_snapshot(user, seq)
 
     @app.get('/api/v1/audit/{seq}')
     def audit_detail(seq: int, user=Depends(audit_reader)):

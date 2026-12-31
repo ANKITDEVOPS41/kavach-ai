@@ -1,0 +1,93 @@
+{
+  "environment": {
+    "utc": "2026-12-31T16:39:49.373418+00:00",
+    "os": "Windows-11-10.0.26300-SP0",
+    "logical_cpus": 12,
+    "cpu": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel",
+    "python": "3.12.14",
+    "database": "SQLite 3.53.1 WAL"
+  },
+  "engine": {
+    "requests": 10000,
+    "elapsed_seconds": 22.682664,
+    "latency_ms": {
+      "p50": 1.9649,
+      "p95": 3.0414,
+      "p99": 12.7609,
+      "max": 47.7117
+    },
+    "requests_per_second": 440.87,
+    "decisions": {
+      "UPI": {
+        "STEP_UP_HOLD": 2500
+      },
+      "FIDO_AP2": {
+        "HARD_BLOCK": 2500
+      },
+      "X402_M2M": {
+        "HARD_BLOCK": 2500
+      },
+      "OPENAI_ACP": {
+        "ALLOW": 2500
+      }
+    }
+  },
+  "chaos": {
+    "Fresh nonce race": {
+      "submissions": 100,
+      "permitted": 1,
+      "attacks": 99,
+      "bypasses": 0,
+      "blocked": 99,
+      "reason": "nonce_replay"
+    },
+    "Spent nonce replays": {
+      "submissions": 100,
+      "permitted": 0,
+      "attacks": 100,
+      "bypasses": 0,
+      "blocked": 100,
+      "reason": "nonce_replay"
+    },
+    "INR velocity burst": {
+      "submissions": 16,
+      "permitted": 2,
+      "attacks": 14,
+      "bypasses": 0,
+      "blocked": 14,
+      "reason": "velocity_circuit_breaker"
+    },
+    "Expired TTL": {
+      "submissions": 16,
+      "permitted": 0,
+      "attacks": 16,
+      "bypasses": 0,
+      "blocked": 16,
+      "reason": "mandate_expired"
+    },
+    "Altered ceiling": {
+      "submissions": 16,
+      "permitted": 0,
+      "attacks": 16,
+      "bypasses": 0,
+      "blocked": 16,
+      "reason": "mandate_signature_invalid"
+    },
+    "Signed incorrect payee hash": {
+      "submissions": 16,
+      "permitted": 0,
+      "attacks": 16,
+      "bypasses": 0,
+      "blocked": 16,
+      "reason": "payee_hash_mismatch"
+    },
+    "Execution payee swap": {
+      "submissions": 16,
+      "permitted": 0,
+      "attacks": 16,
+      "bypasses": 0,
+      "blocked": 16,
+      "reason": "payee_hash_mismatch"
+    }
+  }
+}

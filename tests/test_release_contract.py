@@ -70,7 +70,11 @@ def test_cloud_aliases_and_opt_in_preview_cors(tmp_path, monkeypatch):
                         kavach_db_path=tmp_path / 'db' / 'ledger.sqlite3', kavach_key_path=tmp_path / 'keys' / 'key.pem')
     assert settings.jwt_secret_bytes == b'\xff' * 32
     with TestClient(create_app(settings)) as client:
-        assert client.get('/healthz').status_code == 200
+        monkeypatch.setenv('RENDER_GIT_COMMIT', 'd'*40)
+        for path in ('/healthz', '/.well-known/jwks.json'):
+            response = client.get(path)
+            assert response.status_code == 200
+            assert response.headers['x-kavach-revision'] == 'd'*40
         assert client.post('/api/v1/auth/demo-launch', json={'role': 'AUDITOR'}).status_code == 403
         for origin in ('https://k.example', 'https://app.example', 'https://pr-25.vercel.app'):
             response = client.options('/api/v1/health', headers={'Origin': origin, 'Access-Control-Request-Method': 'GET'})
