@@ -1,0 +1,23 @@
+{
+  "name": "@kavach/sdk",
+  "version": "3.0.0",
+  "description": "Payment intent verification, offline receipts and checkout guards for KAVACH",
+  "type": "module",
+  "engines": {"node": ">=20"},
+  "files": ["dist"],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"}
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "node --test tests/sdk.test.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "typescript": "~5.9.3"
+  }
+}

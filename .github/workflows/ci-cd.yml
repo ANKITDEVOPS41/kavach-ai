@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, feat/v3-enterprise]
   pull_request:
     branches: [main]
 permissions:
@@ -9,13 +9,42 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      KAVACH_TEST_POSTGRES_URL: postgresql://postgres:ci-only@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
-      - run: python -m pytest tests/test_payment_firewall.py -q
+      - run: python -m pytest -q -rs
+
+  sdks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+      - run: python -m pytest sdk/python/tests -q
+        env:
+          PYTHONPATH: sdk/python
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - run: npm ci && npm run build && npm test
+        working-directory: sdk/typescript
+
   frontend:
     runs-on: ubuntu-latest
     defaults:
@@ -30,4 +59,53 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
+      - run: npm test
       - run: npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r ../backend/requirements.txt
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+
+  deploy:
+    needs: [backend, sdks, frontend]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: render-main
+    steps:
+      - name: Deploy tested revision and verify both public endpoints
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          SERVICE: ${{ vars.RENDER_SERVICE_URL }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$HOOK" ]]; then
+            echo "::notice::RENDER_DEPLOY_HOOK_URL absent. Deployment and live verification skipped."
+            exit 0
+          fi
+          [[ "$HOOK" == https://api.render.com/deploy/* && "$SERVICE" =~ ^https://[a-zA-Z0-9.-]+/?$ ]] || exit 1
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo "::notice::A newer main commit superseded this run."
+            exit 0
+          fi
+          curl --fail --silent --max-time 30 -X POST --url-query "ref=$GITHUB_SHA" "$HOOK" -o /dev/null
+          probe() {
+            curl --silent --fail --max-time 10 -D headers -o body "${SERVICE%/}$1" &&
+              grep -iq "^x-kavach-revision: $GITHUB_SHA[[:space:]]*$" headers &&
+              jq -e "$2" body >/dev/null
+          }
+          for attempt in {1..60}; do
+            if probe /healthz '.status == "ok"' &&
+               probe /.well-known/jwks.json '(.keys | length > 0) and all(.keys[]; .kty == "OKP" and .crv == "Ed25519" and .alg == "EdDSA" and (.kid | length > 0) and (.x | test("^[A-Za-z0-9_-]{43}$")) and (has("d") | not))'; then
+              echo "Healthy service and public Ed25519 JWKS at $GITHUB_SHA"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Timed out verifying the tested revision"
+          exit 1

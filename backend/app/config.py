@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     kavach_allow_vercel_previews: bool = False
     kavach_serve_frontend: bool = False
     kavach_db_path: Path = Path("runtime/kavach_v2.sqlite3")
+    database_url: SecretStr = SecretStr("")
+    kavach_risk_timeout_ms: int = Field(default=250, ge=1, le=30000)
     # The prose contract requires a key outside the repository, unlike the
     # sample .env. Store the default separately in the operator's home.
     kavach_key_path: Path = Path.home() / ".kavach-ai" / "keys" / "kavach_signing_key.pem"
@@ -76,6 +78,18 @@ class Settings(BaseSettings):
     gemini_timeout_s: float = Field(default=30, gt=0, le=120, allow_inf_nan=False)
     approval_ttl_s: int = Field(default=300, ge=1, le=300)
     kavach_run_live: bool = False
+
+    @property
+    def database(self):
+        from app import db
+        target = db.target(self.kavach_db_path, self.database_url.get_secret_value() or None)
+        if isinstance(target, Path):
+            target = _safe_path(target, 'Database')
+            if target == self.kavach_key_path:
+                raise ValueError('Database and signing key paths must differ')
+        elif self.kavach_enable_tamper_demo:
+            raise ValueError('Tamper demo requires local SQLite storage')
+        return target
 
     @property
     def origin_list(self) -> list[str]:

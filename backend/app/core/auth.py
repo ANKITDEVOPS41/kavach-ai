@@ -234,8 +234,8 @@ def _cli() -> None:
     from app.core.crypto import load_or_create_key
     from app.core.policy import seed_profiles
     settings = Settings()
-    db.initialize(settings.kavach_db_path)
-    with db.transaction(settings.kavach_db_path) as conn:
+    db.initialize(settings.database)
+    with db.transaction(settings.database) as conn:
         key = load_or_create_key(settings.kavach_key_path, conn)
         seed_profiles(conn, key)
         bootstrap_user(conn, key, args.email, args.role, password)
