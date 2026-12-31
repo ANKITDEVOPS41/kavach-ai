@@ -2,11 +2,13 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+import logging
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
-from typing import Iterator, TYPE_CHECKING
+from typing import Callable, Iterator, TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
 if TYPE_CHECKING:
@@ -303,7 +305,7 @@ def _sqlite_wal(conn: sqlite3.Connection) -> None:
 
 def initialize(path: Database) -> None:
     """Migrate exactly once, rolling back both schema and version on any failure."""
-    from app.enterprise import migrate
+    from app.enterprise import ensure_v3_extensions, migrate
 
     with closing(connect(path)) as conn:
         sqlite = isinstance(conn, sqlite3.Connection)
@@ -341,6 +343,7 @@ def initialize(path: Database) -> None:
                 conn.execute("UPDATE kavach_schema SET version=? WHERE singleton=1", (SCHEMA_VERSION,))
         elif not _V3_TABLES.issubset(tables):
             raise SchemaVersionError("Version 3 database is missing required tables")
+        ensure_v3_extensions(conn)
         conn.commit()
 
 
@@ -357,3 +360,59 @@ def transaction(path: Database) -> Iterator["sqlite3.Connection | PostgresConnec
         raise
     finally:
         conn.close()
+
+
+@dataclass(frozen=True)
+class WorkflowLease:
+    """Only the owning worker can renew or complete a live workflow."""
+    path: Database
+    kind: str
+    item_id: str
+    owner_id: str
+    ttl_ms: int
+    now_ms: Callable[[], int]
+
+    def claim(self, conn):
+        now = self.now_ms()
+        claimed = conn.execute("""INSERT INTO workflow_leases(kind,item_id,owner_id,lease_expires_at_ms)
+            VALUES (?,?,?,?) ON CONFLICT(kind,item_id) DO UPDATE SET
+            owner_id=excluded.owner_id,lease_expires_at_ms=excluded.lease_expires_at_ms
+            WHERE workflow_leases.lease_expires_at_ms<=?""",
+            (self.kind, self.item_id, self.owner_id, now + self.ttl_ms, now))
+        if claimed.rowcount != 1:
+            raise sqlite3.OperationalError('Workflow already leased')
+
+    def renew(self, conn) -> bool:
+        now = self.now_ms()
+        return conn.execute("""UPDATE workflow_leases SET lease_expires_at_ms=?
+            WHERE kind=? AND item_id=? AND owner_id=? AND lease_expires_at_ms>?""",
+            (now + self.ttl_ms, self.kind, self.item_id, self.owner_id, now)).rowcount == 1
+
+    def release(self, conn):
+        deleted = conn.execute("""DELETE FROM workflow_leases
+            WHERE kind=? AND item_id=? AND owner_id=? AND lease_expires_at_ms>?""",
+            (self.kind, self.item_id, self.owner_id, self.now_ms()))
+        if deleted.rowcount != 1:
+            raise sqlite3.OperationalError('Workflow lease lost')
+
+    @contextmanager
+    def heartbeat(self):
+        stop = threading.Event()
+
+        def refresh():
+            while not stop.wait(self.ttl_ms / 3000):
+                try:
+                    with transaction(self.path) as conn:
+                        if stop.is_set() or not self.renew(conn):
+                            return
+                except sqlite3.Error:
+                    # A transient outage may clear before expiry. Never recreate a lost lease.
+                    logging.getLogger(__name__).warning('Workflow lease renewal failed for %s', self.kind)
+
+        thread = threading.Thread(target=refresh, name='kavach-lease-'+self.kind, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()

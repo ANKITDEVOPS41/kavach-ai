@@ -42,6 +42,16 @@ def migrate(conn):
     webhooks.migrate(conn)
 
 
+def ensure_v3_extensions(conn):
+    """Additive storage for both existing v3 databases and fresh installs."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS workflow_leases(
+        kind TEXT NOT NULL, item_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+        lease_expires_at_ms INTEGER NOT NULL, PRIMARY KEY(kind, item_id))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS tenant_policies(
+        tenant_id TEXT PRIMARY KEY REFERENCES tenants(id),
+        policy_json TEXT NOT NULL CHECK(json_valid(policy_json)))""")
+
+
 def create_tenant(conn, name, *, mode='ENFORCE', environment='live'):
     if name in ('sandbox', 'local') or not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', name):
         raise ValueError('Use a distinct tenant identifier')
@@ -172,4 +182,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-

@@ -77,12 +77,13 @@ def _issued(data: Data) -> Data:
 
 
 def enforce(result: Data) -> None:
-    if result['decision'] == 'ALLOW':
+    action = result.get('effective_action', result.get('decision'))
+    if action == 'ALLOW':
         return
     args = (result['reason_codes'], result['risk_score'], result['receipt']['receipt_hash'], result['receipt'])
-    if result['decision'] == 'STEP_UP_HOLD':
+    if action == 'STEP_UP_HOLD':
         raise KavachStepUpRequiredError(result['tx_id'], *args)
-    raise KavachBlockedError(result['decision'], *args)
+    raise KavachBlockedError(action, *args)
 
 
 def _checked(data: Data, payload: Data, strict: bool) -> PaymentResult:
@@ -305,5 +306,3 @@ class AsyncKavachClient(_Base):
 
     async def simulate_policy(self, batch: Data | None = None, **fields: Any) -> Data:
         return await self._send('/api/v1/policies/simulate', {**(batch or {}), **fields})
-
-

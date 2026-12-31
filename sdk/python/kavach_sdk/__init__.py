@@ -12,4 +12,3 @@ __all__ = [
     'KavachStepUpRequiredError','KavachUnavailableError','KavachValidationError','MCPPaymentGuard',
     'guard_anthropic_tool_use','guard_openai_tool_call','guard_tool',
 ]
-

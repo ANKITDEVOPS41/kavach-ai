@@ -6,11 +6,11 @@ import json
 import math
 import sqlite3
 import time
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, Query
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, ValidationError
 
 from app import db, enterprise, simulation, webhooks
 from app.core import audit, payment_firewall as fw, policy
@@ -22,10 +22,6 @@ from app.services.gateway import WorkflowError
 class PaymentReview(Strict):
     approve: bool
     note: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=240)]
-
-
-class TenantPolicy(Strict):
-    mode: Literal['ENFORCE', 'SHADOW', 'FAIL_OPEN_ON_TIMEOUT']
 
 
 class ReplayPolicy(Strict):
@@ -63,13 +59,40 @@ def _ledger_id(conn):
     return conn.execute('SELECT ledger_id FROM settings WHERE singleton=1').fetchone()[0]
 
 
-def _history(conn, tenant=None, *, before=None):
-    """Derive latest state from signed events, never a mutable approval flag.
+def _active_policy(conn, user):
+    """Read inside a verified ledger snapshot. Older v3 tenants stored only mode."""
+    if 'scope' not in user:
+        return fw.PaymentPolicy(enforcement_mode=user['mode'])
+    tenant = user['tenant_id']
+    row = conn.execute('SELECT policy_json FROM tenant_policies WHERE tenant_id=?', (tenant,)).fetchone()
+    signed = conn.execute("""SELECT canonical_body FROM audit_ledger WHERE event_type='POLICY_UPDATE'
+        AND json_extract(canonical_body,'$.tenant_id')=? ORDER BY seq DESC LIMIT 1""", (tenant,)).fetchone()
+    try:
+        if row:
+            rules = fw.PaymentPolicy.model_validate_json(row[0])
+            payload = rules.model_dump()
+        else:
+            rules = fw.PaymentPolicy(enforcement_mode=user['mode'])
+            payload = {'mode': user['mode']}
+    except ValidationError as exc:
+        raise WorkflowError('PAYMENT_POLICY_INTEGRITY_FAILURE', 503) from exc
+    if (rules.enforcement_mode != user['mode'] or (row and not signed)
+            or (signed and canonical_hash(payload) != json.loads(signed[0])['payload_hash'])):
+        raise WorkflowError('PAYMENT_POLICY_INTEGRITY_FAILURE', 503)
+    return rules
 
-    The left join detects deleted evidence too. Timing and receipt presentation
-    fields are kept separate from the proof because signing itself is timed.
-    """
-    records = {}
+
+def _merge_policy(active, fields):
+    if fields is None:
+        return active
+    try:
+        return fw.PaymentPolicy.model_validate({**active.model_dump(), **fields.model_dump(exclude_unset=True)})
+    except ValidationError as exc:
+        raise WorkflowError('VALIDATION_ERROR', 422) from exc
+
+
+def _history_events(conn, tenant, *, before=None):
+    """Read ordered evidence, including reviews. The left join detects missing proofs."""
     query = """
         SELECT p.proof,p.measurements,a.canonical_body,a.receipt_hash,a.ed25519_signature
         FROM audit_ledger a LEFT JOIN payment_events p ON p.seq=a.seq
@@ -88,10 +111,18 @@ def _history(conn, tenant=None, *, before=None):
         proof = json.loads(row['proof'])
         if canonical_hash(proof) != receipt['payload_hash']:
             raise WorkflowError('PAYMENT_INTEGRITY_FAILURE', 503)
-        timing = json.loads(row['measurements'])
         receipt.update(receipt_hash=row['receipt_hash'], ed25519_signature=row['ed25519_signature'])
-        records[proof['tx_id']] = {**proof, 'receipt': receipt, 'latency_ms': timing['latency_ms'],
-                                    'integrity_ms': timing['integrity_ms'], 'stages': timing['stages']}
+        yield dict(seq=receipt['seq'], event_type=receipt['event_type'], tx_id=proof['tx_id'],
+                   proof=proof, receipt=receipt, measurements=row['measurements'])
+
+
+def _history(conn, tenant=None, *, before=None):
+    """Derive the most recent signed state per payment for live decisions."""
+    records = {}
+    for event in _history_events(conn, tenant, before=before):
+        timing = json.loads(event['measurements'])
+        records[event['tx_id']] = {**event['proof'], 'receipt': event['receipt'], 'latency_ms': timing['latency_ms'],
+                                   'integrity_ms': timing['integrity_ms'], 'stages': timing['stages']}
     return records
 
 
@@ -200,6 +231,7 @@ def register_payments(app, scoped):
             policy.require_valid_audit(conn, key)
 
             def execute():
+                active = _active_policy(conn, user)
                 history = list(_history(conn, tenant).values())
                 integrity_ms = (time.perf_counter_ns()-started)/1e6
                 tx_id = str(uuid4())
@@ -212,7 +244,7 @@ def register_payments(app, scoped):
                     body, key, user['issuer_id'], _ledger_id(conn), history, _now(),
                     2000 if settings.kavach_demo_mode else 60_000,
                     lambda proof: _record(conn, key, proof, user), claim_nonce=claim, tx_id=tx_id,
-                    mode=user['mode'], timeout_ms=settings.kavach_risk_timeout_ms,
+                    active_policy=active, timeout_ms=settings.kavach_risk_timeout_ms,
                     verified_by=user['id'] if 'scope' in user else None)
                 result['integrity_ms'] = integrity_ms
                 _save(conn, result)
@@ -226,16 +258,33 @@ def register_payments(app, scoped):
 
             return enterprise.once(conn, settings.jwt_secret_bytes, user, 'verify', idempotency_key, body, execute)
 
+    policy_reader = scoped(('audit:read','policies:write'), sandbox_only=True)
+
+    @router.get('/policy')
+    def get_policy(user=Depends(policy_reader)):
+        with closing(db.connect(app.state.database)) as conn:
+            conn.execute('BEGIN')
+            enterprise.refresh(conn, user)
+            policy.require_valid_audit(conn, app.state.key)
+            return _active_policy(conn, user).model_dump()
+
     @router.post('/policy')
-    def set_policy(body: TenantPolicy, user=Depends(scoped('policies:write', api_only=True))):
+    def set_policy(body: fw.PolicyFields, user=Depends(scoped('policies:write', api_only=True))):
+        if not body.model_fields_set:
+            raise WorkflowError('VALIDATION_ERROR', 422)
         with db.transaction(app.state.database) as conn:
             enterprise.refresh(conn, user)
             policy.require_valid_audit(conn, app.state.key)
-            conn.execute('UPDATE tenants SET mode=? WHERE id=?', (body.mode, user['tenant_id']))
+            rules = _merge_policy(_active_policy(conn, user), body)
+            mode, snapshot = rules.enforcement_mode, rules.model_dump()
+            conn.execute('UPDATE tenants SET mode=? WHERE id=?', (mode, user['tenant_id']))
+            conn.execute("""INSERT INTO tenant_policies(tenant_id,policy_json) VALUES (?,?)
+                ON CONFLICT(tenant_id) DO UPDATE SET policy_json=excluded.policy_json""",
+                (user['tenant_id'], canonical_json(snapshot)))
             receipt = audit.append_receipt(conn, app.state.key, event_type='POLICY_UPDATE', actor_id=user['id'],
-                actor_role=user['role'], tenant_id=user['tenant_id'], payload_hash=canonical_hash(body.model_dump()),
-                reason_codes=['payment_mode_' + body.mode.lower()])
-            return {'mode':body.mode, 'receipt':receipt}
+                actor_role=user['role'], tenant_id=user['tenant_id'], payload_hash=canonical_hash(snapshot),
+                reason_codes=['payment_mode_' + mode.lower()])
+            return {'mode':mode, 'policy':snapshot, 'receipt':receipt}
 
     @router.post('/transactions/{tx_id}/replay')
     def replay(tx_id: Id, body: ReplayPolicy, user=Depends(scoped('audit:read', api_only=True))):
@@ -243,6 +292,7 @@ def register_payments(app, scoped):
         tenant = user['tenant_id']
         with closing(db.connect(app.state.database)) as conn:
             conn.execute('BEGIN')
+            enterprise.refresh(conn, user)
             policy.require_valid_audit(conn, app.state.key)
             item = _history(conn, tenant).get(tx_id)
             if not item:
@@ -253,7 +303,7 @@ def register_payments(app, scoped):
             inputs = fw.Verification(mandate=item['mandate'], execution=item['execution'])
             result = fw.verify_payment_intent(inputs, app.state.key, item['issuer_id'], _ledger_id(conn),
                 history, item['created_at_ms'], 60_000, lambda proof: None, ceiling_minor=body.ceiling_minor,
-                timeout_ms=app.state.settings.kavach_risk_timeout_ms)
+                active_policy=_active_policy(conn, user), timeout_ms=app.state.settings.kavach_risk_timeout_ms)
             return dict(tx_id=tx_id, would_decide=result['decision'], reason_codes=result['reason_codes'],
                         velocity=result['velocity'], original_receipt_hash=original)
 
@@ -297,19 +347,20 @@ def register_payments(app, scoped):
             return _metrics(_history(conn, user['tenant_id']).values() if valid else [], valid)
 
     @app.post('/api/v1/policies/simulate', tags=['Payments'])
-    def simulate(body: simulation.Batch, user=Depends(scoped(('audit:read','policies:write'), sandbox_only=True))):
+    def simulate(body: simulation.Batch, user=Depends(policy_reader)):
         with closing(db.connect(app.state.database)) as conn:
             if isinstance(conn, sqlite3.Connection):
                 conn.execute('PRAGMA query_only=ON')
             conn.execute('BEGIN')
             enterprise.refresh(conn, user)
-            history = []
-            if body.use_stored_history:
-                # The live integrity error handler queues alerts. Dry runs never publish events.
-                if not audit.verify_ledger(conn, app.state.key.public_key())['valid']:
-                    raise WorkflowError('SIMULATION_INTEGRITY_FAILURE', 503)
-                history = list(_history(conn, user['tenant_id']).values())
+            # The live integrity error handler queues alerts. Dry runs never publish events.
+            if not audit.verify_ledger(conn, app.state.key.public_key())['valid']:
+                raise WorkflowError('SIMULATION_INTEGRITY_FAILURE', 503)
+            active = _active_policy(conn, user)
+            baseline = _merge_policy(active, body.baseline_policy)
+            candidate = _merge_policy(active, body.candidate_policy)
+            history = list(_history_events(conn, user['tenant_id'])) if body.use_stored_history else []
             ledger = _ledger_id(conn)
-        return simulation.run(body, user, ledger, app.state.key, history, _now())
+        return simulation.run(body, user, ledger, app.state.key, history, _now(), baseline, candidate)
 
     app.include_router(router)

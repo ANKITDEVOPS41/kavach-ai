@@ -1,11 +1,13 @@
 """Sprint 1 contracts through HTTP, real signatures and independent DB connections."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import hmac
 import json
 import time
 from threading import Barrier, Event
+from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
@@ -14,7 +16,7 @@ import pytest
 
 from app import db, enterprise, webhooks
 from app.config import Settings
-from app.core import crypto, payment_firewall as fw
+from app.core import auth, crypto, payment_firewall as fw, policy
 from app.core.canonical import canonical_hash
 from app.main import create_app
 
@@ -293,3 +295,138 @@ def test_risk_deadline_returns_before_stalled_scorer(config, monkeypatch):
         finally:
             release.set()
 
+
+def workflow_users(config):
+    ids = {role: str(uuid4()) for role in ('EMPLOYEE', 'APPROVER', 'AUDITOR')}
+    with db.transaction(config.database) as conn:
+        for role, uid in ids.items():
+            conn.execute("INSERT INTO users(id,email,password_hash,role,created_at_ms) VALUES (?,?,'disabled',?,0)",
+                         (uid, role.lower()+'@example.test', role))
+    return ids
+
+
+def test_existing_v3_additive_upgrade(config):
+    # Recreate the pre-2B schema in the disposable database, preserving a scoped tenant.
+    db.initialize(config.database)
+    reader = provision(config, 'merchant', ['audit:read'], mode='SHADOW')
+    with db.transaction(config.database) as conn:
+        conn.execute('DROP TABLE workflow_leases')
+        conn.execute('DROP TABLE tenant_policies')
+    db.initialize(config.database)
+    with TestClient(create_app(config)) as client:
+        response = client.get(BASE+'/policy', headers=reader).raise_for_status().json()
+        assert response['enforcement_mode'] == 'SHADOW'
+        with closing(db.connect(config.database)) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM workflow_leases').fetchone()[0] == 0
+
+
+def test_startup_preserves_inflight_inspection(config):
+    entered, release = Event(), Event()
+
+    def slow(text):
+        entered.set()
+        assert release.wait(12)
+        return dict(risk='safe', rationale='Controlled', detected_categories=[])
+
+    first = create_app(config, classifier=slow)
+    with TestClient(first) as client, ThreadPoolExecutor(1) as pool:
+        ids = workflow_users(config)
+        token = auth.issue_token(config.jwt_secret_bytes, dict(id=ids['EMPLOYEE'], role='EMPLOYEE'))
+        headers = {'Authorization':'Bearer '+token, 'Idempotency-Key':str(uuid4())}
+        future = pool.submit(client.post, '/api/v1/gateway/inspect', headers=headers,
+                             json={'text':'Summarize the public transit schedule.'})
+        try:
+            assert entered.wait(5)
+            with TestClient(create_app(config)), closing(db.connect(config.database)) as conn:
+                assert conn.execute('SELECT state FROM requests').fetchone()[0] == 'SUBMITTED'
+                lease = conn.execute("SELECT owner_id FROM workflow_leases WHERE kind='gateway'").fetchone()
+                assert lease[0] == first.state.gateway.worker_id
+        finally:
+            release.set()
+        response = future.result(timeout=5)
+        assert response.status_code == 201 and response.json()['state'] == 'PENDING_APPROVAL'
+        with closing(db.connect(config.database)) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM workflow_leases').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('kind', ['benchmark', 'gateway'])
+def test_lease_heartbeat_during_external_work(config, kind):
+    entered, release = Event(), Event()
+
+    def wait_for_release():
+        entered.set()
+        assert release.wait(12)
+
+    def classify(text):
+        if kind == 'benchmark':
+            wait_for_release()
+        return dict(risk='safe', rationale='Controlled', detected_categories=[])
+
+    def cloud(payload):
+        wait_for_release()
+        return dict(summary='Reviewed draft.', action='draft_only', preserved_tokens=[])
+
+    app = create_app(config, classifier=classify, cloud=cloud, cloud_ready=lambda: True)
+    with TestClient(app), ThreadPoolExecutor(1) as pool:
+        ids = workflow_users(config)
+        gateway, benchmarks = app.state.gateway, app.state.benchmarks
+        service = benchmarks if kind == 'benchmark' else gateway
+        service.lease_ttl_ms = 1500
+        if kind == 'benchmark':
+            item = benchmarks.start(ids['AUDITOR'], ['N01'])['run_id']
+        else:
+            request, _ = gateway.inspect(ids['EMPLOYEE'], 'Summarize our brochure.', str(uuid4()))
+            item = request['request_id']
+            future = pool.submit(gateway.decide, ids['APPROVER'], item, True, 'Reviewed sanitized draft.')
+        try:
+            assert entered.wait(5)
+            with closing(db.connect(config.database)) as conn:
+                def expiry():
+                    return conn.execute("SELECT lease_expires_at_ms FROM workflow_leases WHERE kind=? AND item_id=?",
+                                        (kind, item)).fetchone()[0]
+                initial = expiry()
+                deadline = time.monotonic() + 5
+                while expiry() == initial and time.monotonic() < deadline:
+                    time.sleep(.05)
+                assert expiry() > initial
+                service.recover()
+        finally:
+            release.set()
+        if kind == 'benchmark':
+            deadline = time.monotonic() + 5
+            while benchmarks.detail(ids['AUDITOR'], item)['run']['state'] == 'RUNNING' and time.monotonic() < deadline:
+                time.sleep(.05)
+            assert benchmarks.detail(ids['AUDITOR'], item)['run']['state'] == 'COMPLETED'
+        else:
+            assert future.result(timeout=5)['state'] == 'COMPLETED'
+        with closing(db.connect(config.database)) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM workflow_leases').fetchone()[0] == 0
+
+
+def test_expired_workflow_leases_recover_once(config):
+    app = create_app(config)
+    with TestClient(app):
+        ids = workflow_users(config)
+        with db.transaction(config.database) as conn:
+            active = policy.get_active(conn, app.state.key)
+            fields = (active['id'], active['policy_hash'])
+            for state in ('SUBMITTED', 'APPROVED_ROUTING'):
+                item = str(uuid4())
+                conn.execute("""INSERT INTO requests(id,submitter_id,idempotency_key,input_fingerprint,policy_id,
+                    policy_hash,state,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,0,0)""",
+                    (item, ids['EMPLOYEE'], str(uuid4()), '0'*64, *fields, state))
+                conn.execute("INSERT INTO workflow_leases VALUES ('gateway',?,'crashed',1)", (item,))
+            run = str(uuid4())
+            conn.execute("""INSERT INTO benchmark_runs(id,actor_id,policy_id,policy_hash,mode,state,fixture_ids_json,
+                total,started_at_ms) VALUES (?,?,?,?,'LIVE_LOCAL','RUNNING','["N01"]',1,0)""",
+                (run, ids['AUDITOR'], *fields))
+            conn.execute("INSERT INTO workflow_leases VALUES ('benchmark',?,'crashed',1)", (run,))
+        for _ in range(2):
+            app.state.gateway.recover()
+            app.state.benchmarks.recover()
+        with closing(db.connect(config.database)) as conn:
+            assert {r[0] for r in conn.execute('SELECT state FROM requests')} == {'INTERNAL_ERROR','CLOUD_ERROR'}
+            assert conn.execute('SELECT state FROM benchmark_runs').fetchone()[0] == 'INTERRUPTED'
+            assert conn.execute('SELECT COUNT(*) FROM workflow_leases').fetchone()[0] == 0
+            assert conn.execute("""SELECT COUNT(*) FROM audit_ledger
+                WHERE event_type IN ('RECOVERY','BENCHMARK_COMPLETION')""").fetchone()[0] == 3

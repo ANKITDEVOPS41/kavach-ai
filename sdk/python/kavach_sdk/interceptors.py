@@ -4,6 +4,7 @@ from __future__ import annotations
 import inspect
 import json
 import re
+from collections.abc import Iterable
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 from typing import Any, Callable
@@ -18,10 +19,24 @@ Client = KavachClient | AsyncKavachClient
 Provider = Data | Callable[[], Any]
 
 
+def _checked_pairs(pairs: Iterable[tuple[str, Any]]) -> Data:
+    seen = set()
+    result = {}
+    for key, value in pairs:
+        if not isinstance(key, str):
+            raise KavachValidationError('Expected a tool argument object')
+        name = key.strip().lower()
+        if name in _RESERVED or name in seen:
+            raise KavachValidationError('Reserved control parameter rejected')
+        seen.add(name)
+        result[key] = value
+    return result
+
+
 def _clean(args: Data) -> Data:
-    if not isinstance(args,dict) or any(not isinstance(k,str) for k in args):
+    if not isinstance(args, dict):
         raise KavachValidationError('Expected a tool argument object')
-    return {k:v for k,v in args.items() if k.strip().lower() not in _RESERVED}
+    return _checked_pairs(args.items())
 
 
 def _normalize(args: Data, names: tuple[str,str,str,str]) -> Data:
@@ -87,9 +102,7 @@ def guard_tool(client: Client, *, mandate_provider: Provider, rail: str,
             fields = dict(bound.arguments)
             if extra:
                 fields.update(fields.pop(extra))
-            if _RESERVED.intersection(fields):
-                raise KavachValidationError('Reserved tool parameter')
-            normalized = _normalize(fields, names)
+            normalized = _normalize(_clean(fields), names)
             for name in names[:3]:
                 if name in bound.arguments:
                     bound.arguments[name] = normalized[name]
@@ -151,7 +164,8 @@ def _field(block: Any, name: str) -> Any:
 def _tool_args(args: Any, options: Data) -> Data:
     if isinstance(args,str):
         try:
-            args = json.loads(args)
+            # Reject duplicate JSON fields before a dict can discard them.
+            args = json.loads(args, object_pairs_hook=_checked_pairs)
         except (ValueError,RecursionError) as exc:
             raise KavachValidationError('Invalid tool JSON') from exc
     fields = _clean(args)
@@ -212,4 +226,3 @@ class MCPPaymentGuard:
             return {'jsonrpc':'2.0','id':request.get('id'), 'result':{
                 'resultType':'complete','isError':True,'structuredContent':refusal,
                 'content':[{'type':'text','text':json.dumps(refusal)}]}}
-

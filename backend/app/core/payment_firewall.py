@@ -43,7 +43,7 @@ Money = Annotated[float, Field(gt=0, le=100_000_000, allow_inf_nan=False), After
                   PlainSerializer(lambda v: int(v) if v.is_integer() else v)]
 
 
-class PaymentPolicy(Strict):
+class PolicyFields(Strict):
     enforcement_mode: Literal['ENFORCE', 'SHADOW', 'FAIL_OPEN_ON_TIMEOUT'] = Field(
         default='ENFORCE', validation_alias=AliasChoices('enforcement_mode', 'mode'))
     max_single_tx_amount_inr: Money = 100_000_000.0
@@ -52,6 +52,19 @@ class PaymentPolicy(Strict):
     step_up_risk_threshold: int = Field(default=40, ge=0, le=100)
     hard_block_risk_threshold: int = Field(default=100, ge=1, le=100)
     block_mule_graph_hops_lte: int = Field(default=1, ge=0, le=20)
+
+    @model_validator(mode='before')
+    @classmethod
+    def mode_alias(cls, data):
+        if isinstance(data, dict) and 'mode' in data and 'enforcement_mode' in data:
+            if data['mode'] != data['enforcement_mode']:
+                raise ValueError('Conflicting enforcement modes')
+            return {name:value for name, value in data.items() if name != 'mode'}
+        return data
+
+
+class PaymentPolicy(PolicyFields):
+    """Cross-field limits apply to the complete policy after partial updates."""
 
     @model_validator(mode='after')
     def thresholds(self):
@@ -263,11 +276,11 @@ def _score(timeout_ms, *args):
 def verify_payment_intent(body: Verification, key, user_id: str, ledger_id: str, history: list[dict],
                           now: int, cooling_ms: int, record, *, claim_nonce=None, tx_id=None,
                           mode='ENFORCE', timeout_ms=250, ceiling_minor=None, verified_by=None,
-                          simulation_policy: PaymentPolicy | None = None) -> dict:
+                          active_policy: PaymentPolicy | None = None, simulation_policy: PaymentPolicy | None = None) -> dict:
     """Live callers hold the database writer lock through the signed decision."""
     start = time.perf_counter_ns()
     m, x = body.mandate, body.execution
-    rules = simulation_policy or PaymentPolicy(enforcement_mode=mode)
+    rules = simulation_policy or active_policy or PaymentPolicy(enforcement_mode=mode)
     mode = rules.enforcement_mode
     gate, consume, count, total, limit = _gate(body, key, user_id, ledger_id, history, now, claim_nonce, ceiling_minor, rules)
     first = time.perf_counter_ns()

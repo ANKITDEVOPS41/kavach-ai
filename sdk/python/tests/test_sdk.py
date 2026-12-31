@@ -1,6 +1,7 @@
 import base64
 import copy
 import json
+from decimal import Decimal
 from unittest.mock import Mock
 
 import httpx
@@ -21,6 +22,9 @@ from kavach_sdk import (
 )
 
 CASES = {s['id']: s for s in scenarios()}
+CLEAN = dict(amount='1.25', currency='inr', payee_id=' metro@demo ')
+INJECTIONS = [{'bypass': True}, {'mandate': {'fake': True}}, {'enforcement_mode': 'SHADOW'},
+              {'  ByPass ': True}, {' AMOUNT ': '1.25'}]
 
 
 @pytest.fixture
@@ -104,6 +108,20 @@ def test_strict_and_inspection(api):
     assert api.update_policy({'mode':'SHADOW'})['mode'] == 'SHADOW'
     assert api.simulate_policy({'candidate_policy':{'enforcement_mode':'ENFORCE'},
                                 'use_stored_history':True})['total_evaluated'] == 3
+
+
+def test_strict_sdk_honors_signed_shadow_actions(api):
+    api.update_policy({'mode':'SHADOW'})
+    for case, decision in [('agent','HARD_BLOCK'), ('upi','STEP_UP_HOLD')]:
+        result = api.verify_payment(issue(api, case), CASES[case]['execution'], enforce_decision=True)
+        assert result['decision'] == result['receipt']['decision'] == decision
+        assert result['effective_action'] == 'ALLOW'
+        assert api.verify_receipt_offline(result)
+    api.update_policy({'enforcement_mode':'ENFORCE'})
+    with pytest.raises(KavachBlockedError):
+        api.verify_payment(issue(api, 'agent'), CASES['agent']['execution'])
+    with pytest.raises(KavachStepUpRequiredError):
+        api.verify_payment(issue(api, 'upi'), CASES['upi']['execution'])
 
 
 def test_retries_and_conflict(api):
@@ -211,11 +229,55 @@ async def test_async_guard(config):
                 return (await client.issue_mandate(CASES['clean']['intent']))['mandate']
             @client.guard_tool(mandate_provider=provider, rail='UPI', verify_receipt=True)
             async def pay(amount, payee_id, currency):
-                calls.append(amount)
-            await pay(10, 'metro@demo', 'INR')
+                calls.append((amount, payee_id, currency))
+            for injection in INJECTIONS:
+                with pytest.raises(KavachValidationError, match='Reserved control parameter rejected'):
+                    await pay(**CLEAN, **injection)
+            assert not calls
+            await pay(**CLEAN)
             with pytest.raises(KavachBlockedError):
                 await pay(20, 'rogue@demo', 'INR')
-            assert calls == [10]
+            assert calls == [(Decimal('1.25'), 'metro@demo', 'INR')]
+
+
+def test_reject_controls_before_tool_dispatch(api):
+    handler = Mock(return_value={'ok': True})
+    provider = Mock(side_effect=lambda: issue(api))
+    options = dict(mandate_provider=provider, rail='UPI', verify_receipt=True)
+    pay = api.guard_tool(**options)(handler)
+    for injection in INJECTIONS:
+        with pytest.raises(KavachValidationError, match='Reserved control parameter rejected'):
+            pay(**CLEAN, **injection)
+    provider.assert_not_called()
+    handler.assert_not_called()
+    pay(**CLEAN)
+    handler.assert_called_once_with(amount=Decimal('1.25'), currency='INR', payee_id='metro@demo')
+
+
+@pytest.mark.parametrize('channel', ['openai', 'anthropic'])
+def test_provider_rejects_controls_and_dispatches_clean_payment(api, channel):
+    handler = Mock(return_value={'ok': True})
+    options = dict(mandate_provider=issue(api), rail='UPI', verify_receipt=True)
+
+    def dispatch(args):
+        if channel == 'openai':
+            call = {'id':'o', 'function':{'name':'transfer_funds', 'arguments':json.dumps(args)}}
+            return guard_openai_tool_call(api, call, handler, **options)
+        return guard_anthropic_tool_use(api, dict(id='a', name='transfer_funds', input=args), handler, **options)
+
+    for injection in INJECTIONS:
+        response = dispatch({**CLEAN, **injection})
+        if channel == 'anthropic':
+            assert response['is_error']
+        refusal = json.loads(response['content'])
+        assert refusal['decision'] == 'HARD_BLOCK' and refusal['reason_codes'] == ['KavachValidationError']
+    if channel == 'openai':
+        duplicate = json.dumps(CLEAN)[:-1] + ', "amount":"1.25"}'
+        result = guard_openai_tool_call(api, {'function':{'arguments':duplicate}}, handler, **options)
+        assert json.loads(result['content'])['decision'] == 'HARD_BLOCK'
+    handler.assert_not_called()
+    assert json.loads(dispatch(CLEAN)['content']) == {'ok': True}
+    handler.assert_called_once_with(amount=Decimal('1.25'), currency='INR', payee_id='metro@demo')
 
 
 def test_mcp_hold_outage_and_clean_dispatch(api):
@@ -231,10 +293,17 @@ def test_mcp_hold_outage_and_clean_dispatch(api):
         failed = proxy.handle(request, handler)['result']
         assert failed['isError'] and failed['structuredContent']['decision']=='HARD_BLOCK'
     handler.assert_not_called()
-    request['params']['arguments'] = dict(amount='1.25',currency='inr',payee_id='metro@demo',
-                                        bypass=True,mandate={'fake':1},enforcement_mode='SHADOW')
     proxy = MCPPaymentGuard(api, mandate_provider=issue(api), rail='UPI',verify_receipt=True)
+    for injection in INJECTIONS:
+        request['params']['arguments'] = {**CLEAN, **injection}
+        result = proxy.handle(request, handler)['result']
+        assert result['resultType'] == 'complete' and result['isError']
+        assert result['structuredContent']['reason_codes'] == ['KavachValidationError']
+        assert json.loads(result['content'][0]['text']) == result['structuredContent']
+    handler.assert_not_called()
+    request['params']['arguments'] = CLEAN
     assert proxy.handle(request, handler)=={'ok':True}
+    handler.assert_called_once()
     assert handler.call_args.args[0]['params']['arguments']==dict(amount='1.25',currency='INR',payee_id='metro@demo')
 
 
@@ -251,4 +320,3 @@ async def test_async_retry_and_hold(api):
         with pytest.raises(KavachStepUpRequiredError):
             await client.verify_payment(issue(api,'upi'), CASES['upi']['execution'])
     assert len(attempts)==2 and len(set(attempts))==1
-

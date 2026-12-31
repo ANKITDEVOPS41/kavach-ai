@@ -1,5 +1,5 @@
 """Compare policies over an ordered cohort with isolated nonce and velocity histories."""
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import uuid4
@@ -34,8 +34,8 @@ class Item(Strict):
 
 
 class Batch(Strict):
-    baseline_policy: fw.PaymentPolicy | None = None
-    candidate_policy: fw.PaymentPolicy
+    baseline_policy: fw.PolicyFields | None = None
+    candidate_policy: fw.PolicyFields
     use_stored_history: bool = False
     history_limit: int = Field(default=200, ge=1, le=500)
     transactions: list[Item] = Field(default_factory=list, max_length=500)
@@ -49,11 +49,28 @@ class Batch(Strict):
         return self
 
 
-def _inputs(batch, user, ledger, key, history, now):
+def _inputs(batch, user, ledger, key, history, now, histories):
     if batch.use_stored_history:
-        for row in history[-batch.history_limit:]:
+        cohort = deque((e['seq'] for e in history if e['event_type'] == 'PAYMENT_VERIFY'),
+                       maxlen=batch.history_limit)
+        if not cohort:
+            return
+        for event in history:
+            row, tx_id = event['proof'], event['tx_id']
+            if event['seq'] < cohort[0]:
+                for records in histories:
+                    records[tx_id] = row
+                continue
+            if event['event_type'] == 'PAYMENT_REVIEW':
+                # Apply observed outcomes only to branches that actually paused.
+                for records in histories:
+                    current = records[tx_id]
+                    if current.get('effective_action', current['decision']) == 'STEP_UP_HOLD':
+                        records[tx_id] = dict(current, decision=row['decision'], effective_action=row['decision'],
+                                              reviewed_at_ms=row['reviewed_at_ms'], reason_codes=row['reason_codes'])
+                continue
             body = fw.Verification(mandate=row['mandate'], execution=row['execution'])
-            yield row['tx_id'], body, row['issuer_id'], row['created_at_ms'], key, None
+            yield tx_id, body, row['issuer_id'], row['created_at_ms'], key, None
         return
 
     # Stress fixtures never receive a production signature. Real verification
@@ -69,39 +86,41 @@ def _inputs(batch, user, ledger, key, history, now):
         yield item.tx_id, body, user['issuer_id'], now, signer, item.expected_outcome
 
 
-def run(batch, user, ledger, key, history, now):
-    active = fw.PaymentPolicy(enforcement_mode=user['mode'])
-    baseline = batch.baseline_policy or active
-    candidate = batch.candidate_policy
-    if 'enforcement_mode' not in candidate.model_fields_set:
-        candidate = candidate.model_copy(update={'enforcement_mode':active.enforcement_mode})
-    prior = history[:-batch.history_limit] if batch.use_stored_history else []
-    histories = (list(prior), list(prior))
-    counts = [dict(ALLOW=0, STEP_UP_HOLD=0, HARD_BLOCK=0) for _ in histories]
+def _deltas(results, field):
     changes = Counter()
     transitions = Counter()
+    for row in results:
+        before, after = row['baseline_' + field], row['candidate_' + field]
+        if before != after:
+            changes[after] += 1
+            transitions[f'{before}->{after}'] += 1
+    return dict(unchanged=len(results)-sum(changes.values()), newly_blocked=changes['HARD_BLOCK'],
+                newly_held=changes['STEP_UP_HOLD'], newly_allowed=changes['ALLOW'], transition_matrix=dict(transitions))
+
+
+def run(batch, user, ledger, key, history, now, baseline, candidate):
+    histories = ({}, {})
+    counts = [dict(ALLOW=0, STEP_UP_HOLD=0, HARD_BLOCK=0) for _ in histories]
     protected = {'INR':0, 'USD':0}
     labels = Counter()
     results = []
-    for tx_id, body, issuer, at, signer, expected in _inputs(batch, user, ledger, key, history, now):
+    for tx_id, body, issuer, at, signer, expected in _inputs(batch, user, ledger, key, history, now, histories):
         for rules, records, totals in zip((baseline, candidate), histories, counts):
-            result = fw.verify_payment_intent(body, signer, issuer, ledger, records, at, 0,
+            result = fw.verify_payment_intent(body, signer, issuer, ledger, list(records.values()), at, 0,
                 lambda proof: None, tx_id=tx_id, simulation_policy=rules)
-            records.append(result)
+            records[tx_id] = result
             totals[result['decision']] += 1
 
-        old, new = (records[-1] for records in histories)
+        old, new = (records[tx_id] for records in histories)
         a, b = old['decision'], new['decision']
-        if a != b:
-            changes[b] += 1
-            transitions[f'{a}->{b}'] += 1
-            if a == 'ALLOW':
-                protected[new['currency']] += fw.minor(new['amount'])
+        if a == 'ALLOW' and a != b:
+            protected[new['currency']] += fw.minor(new['amount'])
         if expected:
             labels[expected] += int(b != 'ALLOW') - int(a != 'ALLOW')
         results.append(dict(tx_id=tx_id, rail=new['protocol'], amount=new['amount'], currency=new['currency'],
             baseline_decision=a, candidate_decision=b, changed=a != b,
             baseline_effective_action=old['effective_action'], candidate_effective_action=new['effective_action'],
+            effective_action_changed=old['effective_action'] != new['effective_action'],
             baseline_risk_score=old['risk_score'], candidate_risk_score=new['risk_score'],
             added_reason_codes=sorted(set(new['reason_codes']) - set(old['reason_codes'])),
             removed_reason_codes=sorted(set(old['reason_codes']) - set(new['reason_codes']))))
@@ -110,9 +129,9 @@ def run(batch, user, ledger, key, history, now):
         evaluated_at=datetime.fromtimestamp(now/1000, timezone.utc).isoformat(),
         total_evaluated=len(results), baseline_policy_snapshot=baseline.model_dump(),
         candidate_policy_snapshot=candidate.model_dump(), baseline_counts=counts[0], candidate_counts=counts[1],
-        decision_deltas=dict(unchanged=len(results)-sum(changes.values()), newly_blocked=changes['HARD_BLOCK'],
-            newly_held=changes['STEP_UP_HOLD'], newly_allowed=changes['ALLOW'], transition_matrix=dict(transitions)),
+        decision_deltas=_deltas(results, 'decision'),
+        effective_action_changed=sum(row['effective_action_changed'] for row in results),
+        effective_action_deltas=_deltas(results, 'effective_action'),
         impact_metrics=dict(estimated_volume_newly_protected={k:v/100 for k,v in protected.items()},
             has_ground_truth_labels=bool(labels), false_positive_delta=labels['ALLOW'] if labels else None,
             fraud_catch_delta=labels['BLOCK_OR_HOLD'] if labels else None), results=results)
-

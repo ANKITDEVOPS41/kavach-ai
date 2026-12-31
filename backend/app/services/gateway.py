@@ -121,8 +121,8 @@ class Gateway:
                  classifier: Callable[[str], Any] | None = None,
                  cloud: Callable[[str], Any] | None = None,
                  cloud_ready: Callable[[], bool] | None = None,
-                 now_ms: Callable[[], int] | None = None, ttl_seconds: int = 300):
-        if len(jwt_secret) < 32 or not 1 <= ttl_seconds <= 300:
+                 now_ms: Callable[[], int] | None = None, ttl_seconds: int = 300, lease_ttl_ms: int = 30_000):
+        if len(jwt_secret) < 32 or not 1 <= ttl_seconds <= 300 or lease_ttl_ms <= 0:
             raise ValueError('invalid gateway configuration')
         self.path = Path(path) if isinstance(path, str) else path
         self.key = signing_key
@@ -134,6 +134,11 @@ class Gateway:
         self.cloud_ready = cloud_ready
         self.now_ms = now_ms or (lambda: time.time_ns() // 1_000_000)
         self.ttl_ms = ttl_seconds * 1000
+        self.worker_id = str(uuid4())
+        self.lease_ttl_ms = lease_ttl_ms
+
+    def _lease(self, request_id):
+        return db.WorkflowLease(self.path, 'gateway', request_id, self.worker_id, self.lease_ttl_ms, self.now_ms)
 
     def _integrity(self, conn: sqlite3.Connection) -> None:
         settings = conn.execute('SELECT key_id FROM settings WHERE singleton=1').fetchone()
@@ -281,7 +286,14 @@ class Gateway:
             conn.execute("INSERT INTO requests (id,submitter_id,idempotency_key,input_fingerprint,policy_id,policy_hash,state,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,'SUBMITTED',?,?)",
                          (request_id, actor['id'], idempotency_key, fingerprint, policy['id'], policy['policy_hash'], now, now))
             self._receipt(conn, self._row(conn, request_id), 'SUBMISSION', actor=actor)
+            lease = self._lease(request_id)
+            lease.claim(conn)
 
+        with lease.heartbeat():
+            return self._inspect_submitted(lease, actor_id, text, policy)
+
+    def _inspect_submitted(self, lease, actor_id, text, policy):
+        request_id = lease.item_id
         started = time.monotonic_ns()
         timings: dict[str, int | None] = {name: None for name in audit.LATENCY_FIELDS}
         state, decision, reasons, payload, spans, redactions, risk = 'INTERNAL_ERROR', 'BLOCK', ['inspection_error'], None, [], {}, None
@@ -332,6 +344,7 @@ class Gateway:
                 raise WorkflowError('INVALID_STATE', 409)
             row = self._row(conn, request_id)
             self._receipt(conn, row, 'INSPECTION', actor=actor, classifier_mode=classifier_mode)
+            lease.release(conn)
             view = self._view(conn, row)
         if state == 'INTERNAL_ERROR':
             raise WorkflowError('BUSY' if busy else 'INTERNAL_ERROR', 503)
@@ -411,12 +424,15 @@ class Gateway:
                     self._receipt(conn, row, 'APPROVAL' if approve else 'REJECTION', actor=actor, note_hash=canonical_hash(note))
                     if not approve:
                         return self._view(conn, row)
+                    self._lease(request_id).claim(conn)
             if expired:
                 raise WorkflowError('EXPIRED', 409)
-            return self._route(request_id)
+            with self._lease(request_id).heartbeat():
+                return self._route(request_id)
 
     def _route(self, request_id: str) -> dict[str, Any]:
         """Called under the shared policy/egress lock after committed approval."""
+        lease = self._lease(request_id)
         with db.transaction(self.path) as conn:
             self._integrity(conn)
             row = self._row(conn, request_id)
@@ -439,7 +455,10 @@ class Gateway:
                 conn.execute("UPDATE requests SET state='CLOUD_ERROR',reasons_json=?,updated_at_ms=? WHERE id=?", (canonical_json(['provider_not_configured']), self.now_ms(), request_id))
                 row = self._row(conn, request_id)
                 self._receipt(conn, row, 'CLOUD_EXECUTION')
+                lease.release(conn)
                 return self._view(conn, row)
+            if not lease.renew(conn):
+                raise WorkflowError('INVALID_STATE', 409)
             changed = conn.execute("UPDATE requests SET cloud_attempted=1,updated_at_ms=? WHERE id=? AND state='APPROVED_ROUTING' AND cloud_attempted=0", (self.now_ms(), request_id))
             if changed.rowcount != 1:
                 raise WorkflowError('INVALID_STATE', 409)
@@ -481,16 +500,24 @@ class Gateway:
                 raise WorkflowError('INVALID_STATE', 409)
             row = self._row(conn, request_id)
             self._receipt(conn, row, 'CLOUD_EXECUTION')
+            lease.release(conn)
             return self._view(conn, row)
 
     def recover(self) -> None:
         """Mark interrupted work explicitly; never dispatch a recovered request."""
-        with policy_egress_lock, db.transaction(self.path) as conn:
+        with db.transaction(self.path) as conn:
+            rows = conn.execute("""SELECT r.* FROM requests r LEFT JOIN workflow_leases l
+                ON l.kind='gateway' AND l.item_id=r.id
+                WHERE r.state IN ('SUBMITTED','APPROVED_ROUTING')
+                AND (l.lease_expires_at_ms IS NULL OR l.lease_expires_at_ms<=?)
+                ORDER BY r.id""", (self.now_ms(),)).fetchall()
+            if not rows:
+                return
             self._integrity(conn)
-            rows = conn.execute("SELECT * FROM requests WHERE state IN ('SUBMITTED','APPROVED_ROUTING') ORDER BY id").fetchall()
             for row in rows:
                 state = 'INTERNAL_ERROR' if row['state'] == 'SUBMITTED' else 'CLOUD_ERROR'
                 reason = 'inspection_interrupted' if row['state'] == 'SUBMITTED' else 'routing_outcome_unknown'
                 conn.execute('UPDATE requests SET state=?,decision=COALESCE(decision,?),reasons_json=?,updated_at_ms=? WHERE id=?',
                              (state, 'BLOCK', canonical_json([reason]), self.now_ms(), row['id']))
                 self._receipt(conn, self._row(conn, row['id']), 'RECOVERY')
+                conn.execute("DELETE FROM workflow_leases WHERE kind='gateway' AND item_id=?", (row['id'],))

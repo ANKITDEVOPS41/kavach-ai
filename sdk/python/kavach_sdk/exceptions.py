@@ -48,4 +48,3 @@ class KavachUnavailableError(KavachError):
 
 class KavachSignatureError(KavachError):
     pass
-

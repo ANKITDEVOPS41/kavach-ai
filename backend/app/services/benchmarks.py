@@ -82,8 +82,15 @@ def _inspect_fixture(fixture: dict, document: dict, classifier) -> dict:
 
 
 class BenchmarkService:
-    def __init__(self, path, key, classifier):
+    def __init__(self, path, key, classifier, *, lease_ttl_ms: int = 30_000):
+        if lease_ttl_ms <= 0:
+            raise ValueError('Invalid benchmark lease duration')
         self.path, self.key, self.classifier = path, key, classifier
+        self.worker_id = str(uuid4())
+        self.lease_ttl_ms = lease_ttl_ms
+
+    def _lease(self, run_id):
+        return db.WorkflowLease(self.path, 'benchmark', run_id, self.worker_id, self.lease_ttl_ms, _now_ms)
 
     def _run_view(self, conn, row):
         counts = conn.execute('SELECT COUNT(*) n,COALESCE(SUM(passed),0) p,COALESCE(SUM(zero_leak),0) z FROM benchmark_results WHERE run_id=?', (row['id'],)).fetchone()
@@ -109,6 +116,7 @@ class BenchmarkService:
                              (run_id, actor_id, active['id'], active['policy_hash'], canonical_json(fixture_ids), len(fixture_ids), _now_ms()))
             except sqlite3.IntegrityError as exc:
                 raise WorkflowError('BENCHMARK_RUNNING', 409) from exc
+            self._lease(run_id).claim(conn)
             view = self._run_view(conn, conn.execute('SELECT * FROM benchmark_runs WHERE id=?', (run_id,)).fetchone())
         thread = threading.Thread(target=self._run, args=(run_id, active['document'], fixture_ids), daemon=True, name='kavach-benchmark')
         try:
@@ -119,21 +127,25 @@ class BenchmarkService:
         return view
 
     def _run(self, run_id: str, document: dict, fixture_ids: list[str]) -> None:
-        available = {item['id']: item for item in fixtures()}
         try:
-            for fixture_id in fixture_ids:
-                result = _inspect_fixture(available[fixture_id], document, self.classifier)
-                with db.transaction(self.path) as conn:
-                    policy.require_valid_audit(conn, self.key)
-                    row = conn.execute('SELECT state FROM benchmark_runs WHERE id=?', (run_id,)).fetchone()
-                    if not row or row['state'] != 'RUNNING':
-                        return
-                    conn.execute('INSERT INTO benchmark_results VALUES (?,?,?,?,?,?,?,?,?)',
-                                 (run_id, fixture_id, result['expected_decision'], result['actual_decision'],
-                                  int(result['passed']), int(result['zero_leak']), canonical_json(result['redactions']),
-                                  canonical_json(result['reason_codes']),
-                                  canonical_json({**result['latency'], 'classifier_mode': result['classifier_mode']})))
-            self._finish(run_id, 'COMPLETED')
+            lease = self._lease(run_id)
+            with lease.heartbeat():
+                available = {item['id']: item for item in fixtures()}
+                for fixture_id in fixture_ids:
+                    result = _inspect_fixture(available[fixture_id], document, self.classifier)
+                    with db.transaction(self.path) as conn:
+                        if not lease.renew(conn):
+                            return
+                        policy.require_valid_audit(conn, self.key)
+                        row = conn.execute('SELECT state FROM benchmark_runs WHERE id=?', (run_id,)).fetchone()
+                        if not row or row['state'] != 'RUNNING':
+                            return
+                        conn.execute('INSERT INTO benchmark_results VALUES (?,?,?,?,?,?,?,?,?)',
+                                     (run_id, fixture_id, result['expected_decision'], result['actual_decision'],
+                                      int(result['passed']), int(result['zero_leak']), canonical_json(result['redactions']),
+                                      canonical_json(result['reason_codes']),
+                                      canonical_json({**result['latency'], 'classifier_mode': result['classifier_mode']})))
+                self._finish(run_id, 'COMPLETED')
         except Exception:
             try:
                 self._finish(run_id, 'ERROR')
@@ -147,6 +159,7 @@ class BenchmarkService:
             row = conn.execute('SELECT * FROM benchmark_runs WHERE id=?', (run_id,)).fetchone()
             if not row or row['state'] != 'RUNNING':
                 return
+            self._lease(run_id).release(conn)
             conn.execute('UPDATE benchmark_runs SET state=?,finished_at_ms=? WHERE id=? AND state=?', (state, _now_ms(), run_id, 'RUNNING'))
             engines = {r[0] for r in conn.execute(
                 "SELECT DISTINCT json_extract(latency_json, '$.classifier_mode') FROM benchmark_results WHERE run_id=?",
@@ -158,10 +171,16 @@ class BenchmarkService:
 
     def recover(self) -> None:
         with db.transaction(self.path) as conn:
+            rows = conn.execute("""SELECT r.* FROM benchmark_runs r LEFT JOIN workflow_leases l
+                ON l.kind='benchmark' AND l.item_id=r.id
+                WHERE r.state='RUNNING' AND (l.lease_expires_at_ms IS NULL OR l.lease_expires_at_ms<=?)""",
+                (_now_ms(),)).fetchall()
+            if not rows:
+                return
             policy.require_valid_audit(conn, self.key)
-            rows = conn.execute("SELECT * FROM benchmark_runs WHERE state='RUNNING'").fetchall()
             for row in rows:
                 conn.execute("UPDATE benchmark_runs SET state='INTERRUPTED',finished_at_ms=? WHERE id=?", (_now_ms(), row['id']))
+                conn.execute("DELETE FROM workflow_leases WHERE kind='benchmark' AND item_id=?", (row['id'],))
                 audit.append_receipt(conn, self.key, event_type='BENCHMARK_COMPLETION', actor_role='SYSTEM',
                                      policy_id=row['policy_id'], policy_hash=row['policy_hash'], reason_codes=['benchmark_interrupted'])
 

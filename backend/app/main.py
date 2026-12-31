@@ -174,6 +174,8 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
             while True:
                 await asyncio.sleep(15)
                 try:
+                    await asyncio.to_thread(gateway.recover)
+                    await asyncio.to_thread(benchmarks.recover)
                     await asyncio.to_thread(gateway.expire)
                     await asyncio.to_thread(expire_holds, database, signing_key)
                     await asyncio.to_thread(tamper.sweep_expired)

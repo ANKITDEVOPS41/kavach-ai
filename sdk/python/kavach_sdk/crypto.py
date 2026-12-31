@@ -95,4 +95,3 @@ def verify_webhook_signature(raw_body: bytes, signature_header: str, secret: str
     if not valid:
         raise KavachSignatureError('Webhook signature mismatch')
     return True
-
