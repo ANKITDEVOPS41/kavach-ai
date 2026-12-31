@@ -85,13 +85,14 @@ class RequestBoundary:
             early_headers['Access-Control-Allow-Origin'] = origin
             early_headers['Vary'] = 'Origin'
         parts, total = [], 0
+        limit = 2 * 1024 * 1024 if scope['path'] == '/api/v1/policies/simulate' else 65536
         while True:
             message = await receive()
             if message['type'] == 'http.disconnect':
                 return
             chunk = message.get('body', b'')
             total += len(chunk)
-            if total > 65536:
+            if total > limit:
                 response = _failure('BODY_TOO_LARGE', 413, request_id, 'Request body is too large', headers=early_headers)
                 return await response(scope, receive, send)
             parts.append(chunk)
@@ -282,7 +283,7 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
     auditor = roles('AUDITOR')
     approver = roles('APPROVER')
 
-    def scoped(scope, *, jwt_role=None, api_only=False):
+    def scoped(scope, *, jwt_role=None, api_only=False, sandbox_only=False):
         def require(request: Request, authorization: str | None = Header(None), x_api_key: str | None = Header(None)):
             if x_api_key is not None and authorization is not None:
                 raise APIError('AMBIGUOUS_AUTH', 401)
@@ -294,6 +295,8 @@ def create_app(settings: Settings | None = None, *, classifier=None, cloud=None,
             if api_only:
                 raise APIError('API_KEY_REQUIRED', 401)
             user = current(request, authorization)
+            if sandbox_only and not user['is_demo']:
+                raise APIError('FORBIDDEN', 403)
             if jwt_role and user['role'] != jwt_role:
                 raise APIError('FORBIDDEN', 403)
             return dict(user, tenant_id='sandbox' if user['is_demo'] else 'local',

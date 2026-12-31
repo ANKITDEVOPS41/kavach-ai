@@ -10,7 +10,7 @@ import time
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import AfterValidator, Field, PlainSerializer, StringConstraints
+from pydantic import AfterValidator, AliasChoices, Field, PlainSerializer, StringConstraints, model_validator
 
 from app.core.canonical import canonical_hash
 from app.core.crypto import sign_hash, signing_kid, verification_key, verify_hash
@@ -41,6 +41,23 @@ def _money(value: float) -> float:
 # Preserve the signed representation through JSON.parse/stringify in the browser.
 Money = Annotated[float, Field(gt=0, le=100_000_000, allow_inf_nan=False), AfterValidator(_money),
                   PlainSerializer(lambda v: int(v) if v.is_integer() else v)]
+
+
+class PaymentPolicy(Strict):
+    enforcement_mode: Literal['ENFORCE', 'SHADOW', 'FAIL_OPEN_ON_TIMEOUT'] = Field(
+        default='ENFORCE', validation_alias=AliasChoices('enforcement_mode', 'mode'))
+    max_single_tx_amount_inr: Money = 100_000_000.0
+    new_payee_step_up_threshold_inr: Money = 10_000.0
+    m2m_rolling_60s_cap_usd: Money = 2500.0
+    step_up_risk_threshold: int = Field(default=40, ge=0, le=100)
+    hard_block_risk_threshold: int = Field(default=100, ge=1, le=100)
+    block_mule_graph_hops_lte: int = Field(default=1, ge=0, le=20)
+
+    @model_validator(mode='after')
+    def thresholds(self):
+        if self.step_up_risk_threshold > self.hard_block_risk_threshold:
+            raise ValueError('Step-up threshold cannot exceed the block threshold')
+        return self
 
 
 class Intent(Strict):
@@ -156,7 +173,7 @@ def _velocity(m: Mandate, x: Execution, history: list[dict], now: int, ceiling_m
     return len(recent) + 1, total, ceiling_minor or ceiling
 
 
-def _gate(body: Verification, key, actor_id, ledger_id, history, now, claim_nonce, ceiling_minor):
+def _gate(body: Verification, key, actor_id, ledger_id, history, now, claim_nonce, ceiling_minor, rules):
     m, x = body.mandate, body.execution
     try:
         public = verification_key(key, m.kid)
@@ -179,13 +196,17 @@ def _gate(body: Verification, key, actor_id, ledger_id, history, now, claim_nonc
         reasons.append('currency_mismatch')
     if minor(x.amount) > minor(m.max_amount):
         reasons.append('amount_ceiling_exceeded')
+    if x.currency == 'INR' and minor(x.amount) > minor(rules.max_single_tx_amount_inr):
+        reasons.append('single_payment_limit')
+    if ceiling_minor is None and m.protocol == 'X402_M2M' and x.currency == 'USD':
+        ceiling_minor = minor(rules.m2m_rolling_60s_cap_usd)
     count, total, limit = _velocity(m, x, history, now, ceiling_minor)
     if total > limit or count > 8:
         reasons.append('velocity_circuit_breaker')
     return reasons, not replay, count, total, limit
 
 
-def _risk(m, x, history, count, total, limit, gate):
+def _risk(m, x, history, count, total, limit, gate, rules):
     graph = network(m.actor_id, x.payee_id)
     reasons = []
     drift = 0
@@ -209,7 +230,7 @@ def _risk(m, x, history, count, total, limit, gate):
     trust = 0
     known = x.payee_id in TRUSTED or any(t['decision'] == 'ALLOW' and t['issuer_id'] == m.issuer_id
                and t['actor_id'] == m.actor_id and t['payee_id'] == x.payee_id for t in history)
-    if not known and minor(x.amount) > {'INR': 1_000_000, 'USD': 50_000}[x.currency]:
+    if not known and minor(x.amount) > {'INR': minor(rules.new_payee_step_up_threshold_inr), 'USD': 50_000}[x.currency]:
         trust = 40
         reasons.append('high_value_new_payee')
     velocity = 100 if {'velocity_circuit_breaker', 'nonce_replay'}.intersection(gate) else 0
@@ -241,14 +262,19 @@ def _score(timeout_ms, *args):
 
 def verify_payment_intent(body: Verification, key, user_id: str, ledger_id: str, history: list[dict],
                           now: int, cooling_ms: int, record, *, claim_nonce=None, tx_id=None,
-                          mode='ENFORCE', timeout_ms=250, ceiling_minor=None, verified_by=None) -> dict:
+                          mode='ENFORCE', timeout_ms=250, ceiling_minor=None, verified_by=None,
+                          simulation_policy: PaymentPolicy | None = None) -> dict:
     """Live callers hold the database writer lock through the signed decision."""
     start = time.perf_counter_ns()
     m, x = body.mandate, body.execution
-    gate, consume, count, total, limit = _gate(body, key, user_id, ledger_id, history, now, claim_nonce, ceiling_minor)
+    rules = simulation_policy or PaymentPolicy(enforcement_mode=mode)
+    mode = rules.enforcement_mode
+    gate, consume, count, total, limit = _gate(body, key, user_id, ledger_id, history, now, claim_nonce, ceiling_minor, rules)
     first = time.perf_counter_ns()
     try:
-        factors, reasons, graph = _score(timeout_ms, m, x, history, count, total, limit, tuple(gate))
+        inputs = (m, x, history, count, total, limit, tuple(gate), rules)
+        # Keep dry runs out of the live scoring pool.
+        factors, reasons, graph = _risk(*inputs) if simulation_policy else _score(timeout_ms, *inputs)
     except TimeoutError:
         # Only the optional risk stage may time out. Identity, nonce, velocity
         # and persistence failures cannot be bypassed by a timeout policy.
@@ -257,9 +283,10 @@ def verify_payment_intent(body: Verification, key, user_id: str, ledger_id: str,
             gate.append('risk_timeout')
     risk = min(sum(factors.values()), 100)
     second = time.perf_counter_ns()
-    if gate or graph['hops'] in (0, 1) or risk == 100:
+    mule_block = graph['hops'] is not None and graph['hops'] <= rules.block_mule_graph_hops_lte
+    if gate or mule_block or risk >= rules.hard_block_risk_threshold:
         decision = 'HARD_BLOCK'
-    elif risk >= 40 or m.intent != x.intent or graph['hops'] is not None:
+    elif risk >= rules.step_up_risk_threshold or m.intent != x.intent or graph['hops'] is not None:
         decision = 'STEP_UP_HOLD'
     else:
         decision = 'ALLOW'
@@ -282,7 +309,7 @@ def verify_payment_intent(body: Verification, key, user_id: str, ledger_id: str,
     stages = [
         dict(stage='A', latency_ms=(first-start)/1e6, status='BLOCK' if gate else 'PASS'),
         dict(stage='B', latency_ms=(second-first)/1e6, status='TIMEOUT' if 'risk_timeout' in reasons
-             else 'BLOCK' if risk == 100 or graph['hops'] in (0, 1)
+             else 'BLOCK' if risk >= rules.hard_block_risk_threshold or mule_block
              else 'HOLD' if reasons else 'PASS'),
         dict(stage='C', latency_ms=(end-second)/1e6,
              status={'HARD_BLOCK':'BLOCK','STEP_UP_HOLD':'HOLD','ALLOW':'PASS'}[decision]),

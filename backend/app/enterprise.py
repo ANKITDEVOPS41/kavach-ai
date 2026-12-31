@@ -75,7 +75,10 @@ def authenticate(conn, token, scope):
         JOIN tenants t ON k.tenant_id=t.id WHERE k.key_hash=? AND k.enabled=1""", (digest,)).fetchone()
     if not row:
         raise WorkflowError('INVALID_TOKEN', 401)
-    if scope not in json.loads(row['scopes']):
+    allowed = json.loads(row['scopes'])
+    if isinstance(scope, tuple):
+        scope = next((s for s in scope if s in allowed), None)
+    if scope not in allowed:
         raise WorkflowError('FORBIDDEN', 403)
     role = {'approvals:decide':'APPROVER', 'audit:read':'AUDITOR', 'policies:write':'AUDITOR'}.get(scope, 'EMPLOYEE')
     return dict(row, role=role, scope=scope, key_hash=digest)

@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 import json
 import math
+import sqlite3
 import time
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -11,7 +12,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Header, Query
 from pydantic import Field, StringConstraints
 
-from app import db, enterprise, webhooks
+from app import db, enterprise, simulation, webhooks
 from app.core import audit, payment_firewall as fw, policy
 from app.core.canonical import canonical_hash, canonical_json
 from app.models.schemas import Id, Strict
@@ -294,5 +295,21 @@ def register_payments(app, scoped):
             conn.execute('BEGIN')
             valid = audit.verify_ledger(conn, app.state.key.public_key())['valid']
             return _metrics(_history(conn, user['tenant_id']).values() if valid else [], valid)
+
+    @app.post('/api/v1/policies/simulate', tags=['Payments'])
+    def simulate(body: simulation.Batch, user=Depends(scoped(('audit:read','policies:write'), sandbox_only=True))):
+        with closing(db.connect(app.state.database)) as conn:
+            if isinstance(conn, sqlite3.Connection):
+                conn.execute('PRAGMA query_only=ON')
+            conn.execute('BEGIN')
+            enterprise.refresh(conn, user)
+            history = []
+            if body.use_stored_history:
+                # The live integrity error handler queues alerts. Dry runs never publish events.
+                if not audit.verify_ledger(conn, app.state.key.public_key())['valid']:
+                    raise WorkflowError('SIMULATION_INTEGRITY_FAILURE', 503)
+                history = list(_history(conn, user['tenant_id']).values())
+            ledger = _ledger_id(conn)
+        return simulation.run(body, user, ledger, app.state.key, history, _now())
 
     app.include_router(router)
