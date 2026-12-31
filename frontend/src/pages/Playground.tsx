@@ -4,27 +4,11 @@ import { useAuth } from '../store/AuthContext';
 import { saveProof, usePayments, useVerification, type Scenario } from '../api/payments';
 import { API_BASE } from '../api/client';
 
-const examples = {
-  'Python · Anthropic / OpenAI / Sarvam': `import os, requests
-def authorize_tool(mandate, execution):
-    r = requests.post(os.environ["KAVACH_API"] + "/payments/verify", headers={"Authorization":"Bearer " + os.environ["KAVACH_TOKEN"]}, json={"mandate":mandate, "execution":execution}, timeout=10)
-    r.raise_for_status()
-    return r.json()["decision"] == "ALLOW"`,
-  'TypeScript · Stripe ACP / x402': `export async function authorize(api: string, token: string, mandate: object, execution: object) {
-  const r = await fetch(api + "/payments/verify", {method:"POST", headers:{"Content-Type":"application/json", Authorization:"Bearer " + token}, body:JSON.stringify({mandate, execution}), signal:AbortSignal.timeout(10000)});
-  if (!r.ok) throw Error("Verification unavailable");
-  return (await r.json()).decision === "ALLOW";
-}`,
-  'UPI PSP · pre-auth webhook': `import os, requests
-def upi_pre_auth(verified_event):
-    r = requests.post(os.environ["KAVACH_API"] + "/payments/verify", headers={"Authorization":"Bearer " + os.environ["KAVACH_TOKEN"]}, json=verified_event, timeout=10)
-    r.raise_for_status()
-    return {"authorized": r.json()["decision"] == "ALLOW"}`,
-};
+import { examples } from './sdkExamples';
 
 export default function Playground() {
   const { user } = useAuth();
-  const [tab, setTab] = useState<keyof typeof examples>('Python · Anthropic / OpenAI / Sarvam');
+  const [tab, setTab] = useState<keyof typeof examples>('Python · Tools + MCP');
   const [copy, setCopy] = useState('');
   const [id, setId] = useState('clean');
   const [raw, setRaw] = useState('');
@@ -53,13 +37,14 @@ export default function Playground() {
   }
   return <main className="page pay-page">
     <header className="page-header"><div><h1>Enterprise SDK &amp; API Playground</h1>
-      <p>Gate the payment tool before execution. Continue only on ALLOW. Stop on errors or timeouts.</p></div></header>
+      <p>Authorize before dispatch. Check the effective action and verify signed evidence.</p></div></header>
     <section className="panel">
       <div className="row pay-tabs">{(Object.keys(examples) as (keyof typeof examples)[]).map(label =>
         <button className="button" key={label} aria-pressed={tab === label} onClick={() => {setTab(label); setCopy('');}}>{label}</button>)}</div>
       <pre className="receipt-json">{examples[tab]}</pre>
       <div className="section-heading">
-        <p>Set KAVACH_API to <code>{new URL(API_BASE, window.location.href).href}</code> and KAVACH_TOKEN to a server-side operator JWT. Pass a previously signed mandate and its proposed execution. Authenticate incoming webhooks first.</p>
+        <p>{tab==='Offline · Ed25519' ? <>Use a trusted key set from <code>/.well-known/jwks.json</code>. Verification runs offline.</> :
+          <>Set KAVACH_API to <code>{new URL(API_BASE, window.location.href).href}</code> and KAVACH_API_KEY to a server-side key with mandates:issue and payments:verify. Use a non-demo backend.</>}</p>
         <button className="button" onClick={() => void copyExample()}><Copy size={15}/>{copy || 'Copy'}</button>
       </div>
     </section>

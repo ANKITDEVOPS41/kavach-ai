@@ -7,6 +7,7 @@ import type { Metrics, RiskGraph, Scenario, Transaction, Transactions } from '..
 import type { Health } from '../api/types';
 import MuleGraph from '../components/MuleGraph';
 import { PaymentReview } from '../components/PaymentReview';
+import { CommandCenter } from '../components/CommandCenter';
 
 const lab = {
   upi: { icon: Landmark, name: 'UPI mule scam', detail: 'Collect request · mule ring' },
@@ -87,7 +88,7 @@ function Pipeline({ tx, busy }: {tx?: Transaction; busy: boolean}) {
 }
 
 export default function PaymentFirewall({ health }: {health?: Health}) {
-  const { user } = useAuth();
+  const { user, token } = useAuth();
   const [params, setParams] = useSearchParams();
   const id = params.get('tx');
   const [editing, setEditing] = useState<Scenario>();
@@ -109,6 +110,7 @@ export default function PaymentFirewall({ health }: {health?: Health}) {
     <header className="page-header"><div><h1>Payment &amp; Agent Firewall</h1>
       <p>Verify an execution against a signed mandate. Synthetic payments only. No funds move.</p></div>
       <Link className="button" to="/playground"><Braces size={16}/> API playground</Link></header>
+    <CommandCenter key={user?.id} token={token!} tenant={user?.is_demo?'sandbox':'local'} writable={false}>
     <MetricsStrip data={metrics.isError ? undefined : metrics.data}/>
     {health?.fastapi === 'DEGRADED' && <p className="error" role="alert">Service degraded. Check system diagnostics before submitting a payment.</p>}
     {error && <div className="error" role="alert">{error.message}</div>}
@@ -148,5 +150,6 @@ export default function PaymentFirewall({ health }: {health?: Health}) {
       </table></div>
       {recent.data?.total === 0 && <p className="empty-state">Run a scenario to record your first check.</p>}
     </section>
+    </CommandCenter>
   </main>;
 }
